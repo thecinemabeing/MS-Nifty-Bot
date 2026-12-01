@@ -133,6 +133,12 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         if self.path.startswith("/api/state"):
             self._send_json(get_state())
         elif self.path.startswith("/api/decisions"):
