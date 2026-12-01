@@ -10,8 +10,12 @@ from typing import Callable, Optional
 
 import pyotp
 import requests
-from SmartApi import SmartConnect
-from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+try:
+    from SmartApi import SmartConnect
+    from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+except Exception:
+    SmartConnect = None  # type: ignore
+    SmartWebSocketV2 = None  # type: ignore
 
 from config import CONFIG
 from logger import get_logger

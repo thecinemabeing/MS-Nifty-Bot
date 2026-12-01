@@ -16,7 +16,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from config import CONFIG
-from angelone_api import AngelOneAPI
+try:
+    from angelone_api import AngelOneAPI
+except Exception:
+    AngelOneAPI = None  # type: ignore
 from logger import get_logger, log_decision
 from utils import round_down_to_lot
 
