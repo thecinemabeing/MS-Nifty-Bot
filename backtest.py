@@ -44,7 +44,7 @@ _log = get_logger("backtest")
 # P&L into rupee P&L when no real premium series is supplied. ATM
 # options run close to delta 0.5; tune via --delta if desired.
 DEFAULT_ATM_DELTA_APPROX = 0.45
-NIFTY_LOT_SIZE = 75  # update to current NSE lot size if it changes
+NIFTY_LOT_SIZE = 65  # update to current NSE lot size if it changes
 
 
 @dataclass

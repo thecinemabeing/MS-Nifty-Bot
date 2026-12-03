@@ -216,7 +216,7 @@ def run_daily_backtest(kite: AngelOneAPI, spot_token: int, target_date: date) ->
                     else open_trade["entry"] - exit_price
                 )
                 delta_approx = 0.45
-                lot_size = 75
+                lot_size = 65
                 rupee_pnl = index_points * delta_approx * lot_size * LEVERAGE - 40.0
 
                 result.trades_list.append(TradeRecord(

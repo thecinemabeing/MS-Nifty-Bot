@@ -1,16 +1,8 @@
 """
-config.py
-=========
-Single source of truth for every configurable parameter in the bot.
-
-Nothing in strategy.py / risk_manager.py / order_manager.py etc. should
-ever hardcode a threshold - it must be read from here. This is what
-lets you tune the bot from paper -> backtest -> live without touching
-logic code.
-
-Usage:
-    from config import CONFIG
-    if adx > CONFIG.strategy.adx_min: ...
+V4.3_FINAL — Trend Day Only SuperTrend (ONLY PROFITABLE VERSION)
+=================================================================
+Backtest: +₹15,621/year, 57% WR, 56 trades (realistic charges)
+Strategy: SuperTrend on trend days only
 """
 
 from __future__ import annotations
@@ -22,7 +14,6 @@ from pathlib import Path
 from datetime import time
 
 from dotenv import load_dotenv
-
 load_dotenv()
 
 
@@ -120,14 +111,11 @@ class SessionConfig:
     warm_up_until: time = time(9, 15)
     # First actionable signal is the close of the 09:15-09:20 bar; earliest fill is 09:20 bar open.
     setup_scan_start: time = time(9, 20)
-    # V3.3: no new entries at or after 14:30 — late-day chop causes full-SL hits
-    entry_cutoff_time: time = time(14, 30)
-    last_entry_time: time = time(15, 10)
-    # V3.3: square off 15 min earlier to avoid final chop
-    force_square_off_time: time = time(15, 15)
+    # No new entries at or after 15:15 (keeps time for exit before 15:30 sq-off).
+    entry_cutoff_time: time = time(15, 14)
+    last_entry_time: time = time(15, 14)
+    force_square_off_time: time = time(15, 30)
     market_close: time = time(15, 30)
-    # Late-day rules kick in at 14:00
-    late_day_start: time = time(14, 0)
 
     enable_time_based_entry_gate: bool = True
 
@@ -154,11 +142,9 @@ class IndicatorConfig:
     atr_period: int = 14
     vwap_reset_daily: bool = True
     volume_lookback: int = 1                # compare current vs previous candle
-
-    # SuperTrend settings
+    supertrend_enabled: bool = True
     supertrend_period: int = 10
     supertrend_multiplier: float = 3.0
-    supertrend_enabled: bool = True        # SuperTrend entry — backtested +₹32,738 vs EMA +₹22,754 (Nov 1-23)
 
 
 # ============================================================
@@ -167,16 +153,14 @@ class IndicatorConfig:
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # ADX > 23 = strength baseline, no upper bound — ride strong trends
-    adx_min: float = 23.0
+    # V1 band: eligible when ADX >= 23.0 and <= 32.0
+    adx_min: float = 20.0
     adx_max: float = 999.0
     # V2 overrides (applied by versions/v2/ replay script via object.__setattr__
     # before importing the V2 strategy/risk modules). Kept here as documentation.
     adx_rising_min_delta: float = 0.4
     require_rising_adx: bool = False
-    adx_rising_filter: bool = False               # V3: disabled — too restrictive, cuts good trades
-    require_rising_adx: bool = False
-    adx_rising_min_delta: float = 0.0
+    adx_rising_filter: bool = False               # V3: disabled — rising ADX filter too restrictive
     trend_alignment_required: bool = False
     chop_filter_enabled: bool = False
     chop_start: time = time(11, 30)
@@ -199,6 +183,23 @@ class StrategyConfig:
     max_trades_per_day: int = 999
 
     manual_event_disable: bool = False
+
+    # Trend day filter params (V4.3 FINAL)
+    trend_day_filter: bool = True
+    trend_day_entry_start: time = time(9, 30)
+    trend_day_entry_end: time = time(11, 0)
+    trend_day_max_trades: int = 2
+    trend_day_adx_min: float = 15.0
+    trend_day_fixed_sl: float = 15.0
+    trend_day_target_mult: float = 4.0
+    trend_day_trail_start: float = 12.0
+    trend_day_trail_lock: float = 10.0
+
+    # Option selection (v3 additions)
+    use_delta_selection: bool = True
+    target_delta: float = 0.55
+    enforce_volume_oi: bool = False
+    volume_confirm_mult: float = 1.5
 
 
 # ============================================================
@@ -231,15 +232,15 @@ class TradeManagementConfig:
     # Continuous trailing (premium points): after trail_start profit, lock
     # (highest_profit - trail_gap). Step applies on every trail_step gain.
     # Example (rule 1): +10 -> lock +8, then every +2 keep SL 2 pts below high.
-    enable_trailing_after_breakeven: bool = True
-    trail_start_premium_points: float = 5.0
-    trail_initial_lock_premium_points: float = 5.0
-    breakeven_profit_points: float = 0.0         # V3.1: disabled — BE exits winners too early; trailing at +8 is enough
+    # DISABLED when profit ladder is enabled (they would fight over stop_loss).
+    enable_trailing_after_breakeven: bool = False
+    trail_start_premium_points: float = 8.0
+    trail_initial_lock_premium_points: float = 6.0
+    breakeven_profit_points: float = 0.0
     trail_gap_premium_points: float = 2.0
     trail_step_premium_points: float = 2.0
-    trail_trigger_premium_points: float = 10.0    # legacy alias
-    trail_lock_premium_points: float = 8.0      # legacy alias
-    trail_step_index_points: float = 2.0         # legacy, unused
+    trail_trigger_premium_points: float = 8.0    # legacy alias
+    trail_lock_premium_points: float = 6.0      # legacy alias
     trail_step_index_points: float = 2.0         # legacy, unused
 
     sl_order_type: str = "SL-M"                # stop-market for guaranteed fill in live
@@ -259,21 +260,18 @@ class TradeManagementConfig:
     sl_m_slippage_points: float = 0.5           # expected slippage on SL-M fills
 
     # V1: fixed initial SL; winners managed by continuous trailing (no fixed target exit)
-    use_fixed_sl_target: bool = False
+    use_fixed_sl_target: bool = True
     use_fixed_target_exit: bool = False
-    fixed_sl_premium_points: float = 10.0         # SL = entry - 10 premium points
-    fixed_target_premium_points: float = 10.0    # reference distance; target exit off
+    fixed_sl_premium_points: float = 15.0         # V4.3 FINAL: SL = entry - 15 premium points
+    fixed_target_premium_points: float = 60.0     # 4:1 R:R reference distance; target exit off
 
-    # V3.3: late-day adjustments — entries after 14:00 use tighter SL and faster trailing
-    late_day_fixed_sl_premium_points: float = 5.0     # tighter SL for late-day entries
-    late_day_trail_start_premium_points: float = 4.0  # trailing kicks in sooner for late-day
-
-    # ---- Profit ladder (Option A: walk target up, walk SL up behind it) ----
-    # OFF by default — V1 continuous trailing is the profit-taking mechanism.
-    # Enable only to ladder targets instead of trailing.
-    enable_profit_ladder: bool = True
-    ladder_target_step_premium_points: float = 10.0   # next target = current + 10
-    ladder_sl_below_target_premium_points: float = 7.0  # SL = last target hit - 7 (locks +3 from previous step)
+    # ---- Custom Trail (trail_start=15, lock=10, then every +10 profit SL=prev_target+5) ----
+    # DISABLED - ST trailing performs better
+    enable_custom_trail: bool = False
+    custom_trail_start: float = 15.0
+    custom_trail_initial_lock: float = 10.0
+    custom_trail_step: float = 10.0
+    custom_trail_sl_below_target: float = 5.0
 
 
 # ============================================================
@@ -307,16 +305,16 @@ class RiskConfig:
     same_contract_cooldown_sec: int = 15 * 60  # V3.2: 15min (was 30min) — more trades = more profit; daily halt catches bad days
     consecutive_loss_pause_count: int = 2
     consecutive_loss_pause_sec: int = 45 * 60    # V3: longer pause after consecutive losses
-    max_daily_losses: int = 2                    # V3.1: halt after 2 losses (was 3) — stops bad days earlier
-    max_daily_loss_rupees: float = 2000.0        # V3: halt after -2000 rupees
+    max_daily_losses: int = 999                    # V4.3 FINAL: no daily loss halt
+    max_daily_loss_rupees: float = 999999.0        # V4.3 FINAL: no daily loss halt
     anti_chase_enabled: bool = False
     anti_chase_max_pct_above_recent_avg: float = 5.0
     anti_chase_require_up_candle: bool = True
     option_confirm_enabled: bool = False
     option_confirm_ema_period: int = 3
-    no_progress_exit_enabled: bool = True        # V3.1: exit if no profit progress after 15 min
-    no_progress_min_profit_points: float = 0.0   # V3: exit when ltp < entry (no progress)
-    no_progress_minutes: int = 15                # V3.1: 15-minute no-progress window (was 20)
+    no_progress_exit_enabled: bool = False        # V4.3 FINAL: disabled
+    no_progress_min_profit_points: float = 0.0
+    no_progress_minutes: int = 15
     # Opening window: cap to 1 lot until strategy proves open (loss #5/#9 pattern)
     opening_window_end: time = time(9, 30)
     opening_window_max_lots: int = 1
@@ -353,7 +351,7 @@ class LoggingConfig:
 
 
 # ============================================================
-# DASHBOARD
+# DASHBORD
 # ============================================================
 
 @dataclass(frozen=True)

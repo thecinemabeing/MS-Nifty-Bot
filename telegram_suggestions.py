@@ -135,13 +135,13 @@ class TradeSuggestionBot:
 
             if adx_val and adx_val >= 23 and adx_val <= 32:
                 if trend == "BULLISH" and price >= ema20_val - 35:
-                    msg.append("<b>✅ SETUP MATCHING - LONG (CE)</b>")
+                    msg.append("<b>✅ SETUP MATCHING - BUY CE</b>")
                     msg.append(f"Entry Zone: ~{price:.2f}")
                     msg.append(f"SL: {price - 10:.2f} | Target: {price + 10:.2f}")
                     msg.append(f"Qty Suggestion: {lots_margin} lot(s) (max by ₹{avail:,.0f} margin, ADX {adx_val:.1f})")
                     msg.append("Type /autosuggest to enable auto suggestions or /stop to disable trading")
                 elif trend == "BEARISH" and price <= ema20_val + 35:
-                    msg.append("<b>✅ SETUP MATCHING - SHORT (PE)</b>")
+                    msg.append("<b>✅ SETUP MATCHING - BUY PE</b>")
                     msg.append(f"Entry Zone: ~{price:.2f}")
                     msg.append(f"SL: {price + 10:.2f} | Target: {price - 10:.2f}")
                     msg.append(f"Qty Suggestion: {lots_margin} lot(s) (max by ₹{avail:,.0f} margin, ADX {adx_val:.1f})")
@@ -150,8 +150,6 @@ class TradeSuggestionBot:
                     msg.append("⏳ Setup forming - Waiting for pullback near EMA20")
             elif adx_val and adx_val < 23:
                 msg.append(f"⚠️ ADX {adx_val:.1f} < 23 - Weak trend, no trade")
-            elif adx_val and adx_val > 32:
-                msg.append(f"⚠️ ADX {adx_val:.1f} > 32 - Overextended, no trade")
             else:
                 msg.append("⏳ Analyzing...")
 

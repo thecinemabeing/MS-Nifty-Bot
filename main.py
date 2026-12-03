@@ -419,6 +419,11 @@ class TradingBot:
         closed_15m = self.candles.get_closed_candles(self.spot_token, CONFIG.session.higher_timeframe_min)
         if len(closed_15m) < 20:
             return
+        
+        # Update trailing stops: SuperTrend trailing (if ladder disabled) OR profit ladder handles its own trailing
+        if not getattr(CONFIG.trade_mgmt, 'enable_profit_ladder', False):
+            self._update_st_trailing_stops(closed_15m)
+        
         vwap_series = [self.candles.get_current_vwap(self.spot_token, CONFIG.session.primary_timeframe_min)] * 1
         # build an aligned vwap series matching closed_5m length using stored candles
         vwap_series = self._vwap_series_for(closed_5m)
@@ -453,6 +458,31 @@ class TradingBot:
             cum_vol += v
             vals.append(cum_pv / cum_vol)
         return vals
+
+    def _update_st_trailing_stops(self, closed_15m: list) -> None:
+        """Update SuperTrend trailing stops for all open positions."""
+        if not closed_15m or len(closed_15m) < 20:
+            return
+        
+        # Compute current SuperTrend value
+        st_period = getattr(CONFIG.indicators, 'supertrend_period', 10)
+        st_mult = getattr(CONFIG.indicators, 'supertrend_multiplier', 3.0)
+        st_vals = ind.supertrend(closed_15m, st_period, st_mult)
+        
+        if not st_vals or st_vals[-1] is None:
+            return
+        
+        st_value = st_vals[-1]
+        current_price = closed_15m[-1].close
+        
+        # Update trailing stops for all open positions
+        for position in self.order_mgr.get_open_positions():
+            if position.state.name == "OPEN":
+                exited = self.order_mgr.update_st_trailing_stop(
+                    position.contract.tradingsymbol, st_value, current_price
+                )
+                if exited:
+                    _log.info("ST_FLIP_EXIT executed for %s", position.contract.tradingsymbol)
 
     def _option_entry_filters(self, contract, premium: float) -> tuple[bool, str]:
         """Anti-chase/option confirmation for a bought option. Returns (ok, reason)."""
@@ -502,9 +532,17 @@ class TradingBot:
 
         try:
             spot_price = signal.entry_price
-            contract = self.option_universe.resolve_atm_contract(spot_price, signal.side)
+            # Use delta-based strike selection with volume/OI confirmation
+            contract = self.option_universe.resolve_contract(
+                spot_price=spot_price,
+                side=signal.side,
+                use_delta=getattr(CONFIG.strategy, 'use_delta_selection', True),
+                target_delta=getattr(CONFIG.strategy, 'target_delta', 0.55),
+                check_volume_oi=getattr(CONFIG.strategy, 'enforce_volume_oi', False),
+                volume_mult=getattr(CONFIG.strategy, 'volume_confirm_mult', 1.5),
+            )
         except Exception:
-            _log.exception("Failed to resolve ATM contract for signal")
+            _log.exception("Failed to resolve contract for signal")
             return
 
         ok, sym_reason = self.risk.can_enter_symbol(contract.tradingsymbol, strike=contract.strike, option_type=contract.option_type)
@@ -543,12 +581,15 @@ class TradingBot:
             contract=contract, side=signal.side, quantity=sizing.quantity,
             entry_price=premium, stop_loss=premium_sl, target=premium_target,
             initial_sl=sl_distance, entry_adx=signal.adx,
+            trail_start=getattr(signal, 'trail_start', 0.0),
+            trail_lock=getattr(signal, 'trail_lock', 0.0),
+            st_value=getattr(signal, 'swing_level', 0.0),
         )
         self._subscribe_active_option(contract.instrument_token)
         trade_num = self.risk.stats.trades_taken + 1
         send_telegram_alert(
             "POSITION_OPEN",
-            f"TRADE: {trade_num} | {contract.tradingsymbol} | Qty: {sizing.quantity} | Side: {signal.side.value} | Entry: ₹{premium:.2f} | SL: ₹{premium_sl:.2f} | Target: ₹{premium_target:.2f} | ADX: {signal.adx:.1f} | Lots: {sizing.lots}",
+            f"TRADE: {trade_num} | {contract.tradingsymbol} | Qty: {sizing.quantity} | Side: {signal.side.display} | Entry: ₹{premium:.2f} | SL: ₹{premium_sl:.2f} | Target: ₹{premium_target:.2f} | ADX: {signal.adx:.1f} | Lots: {sizing.lots}",
         )
 
     def _estimate_margin_per_lot(self, contract, premium: float) -> float:

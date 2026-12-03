@@ -68,7 +68,7 @@ def _summarize_trades(trades: list[dict]) -> dict:
         trade_details.append({
             "event": t.get("event"),
             "symbol": t.get("symbol"),
-            "side": t.get("side"),
+            "side": "BUY" if t.get("side") in ("LONG", "SHORT") else t.get("side"),
             "entry_price": t.get("entry_price"),
             "exit_price": t.get("exit_price"),
             "quantity": t.get("quantity"),
