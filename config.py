@@ -1,8 +1,16 @@
 """
-V4.3_FINAL — Trend Day Only SuperTrend (ONLY PROFITABLE VERSION)
-=================================================================
-Backtest: +₹15,621/year, 57% WR, 56 trades (realistic charges)
-Strategy: SuperTrend on trend days only
+config.py
+=========
+Single source of truth for every configurable parameter in the bot.
+
+Nothing in strategy.py / risk_manager.py / order_manager.py etc. should
+ever hardcode a threshold - it must be read from here. This is what
+lets you tune the bot from paper -> backtest -> live without touching
+logic code.
+
+Usage:
+    from config import CONFIG
+    if adx > CONFIG.strategy.adx_min: ...
 """
 
 from __future__ import annotations
@@ -14,6 +22,7 @@ from pathlib import Path
 from datetime import time
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 
@@ -138,13 +147,9 @@ class IndicatorConfig:
     htf_ema_fast: int = 20
     htf_ema_slow: int = 50
     adx_period: int = 14
-    adx_kite_period: int = 10   # Kite chart-style ADX period (for display/comparison only)
     atr_period: int = 14
     vwap_reset_daily: bool = True
     volume_lookback: int = 1                # compare current vs previous candle
-    supertrend_enabled: bool = True
-    supertrend_period: int = 10
-    supertrend_multiplier: float = 3.0
 
 
 # ============================================================
@@ -153,19 +158,9 @@ class IndicatorConfig:
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # V1 band: eligible when ADX >= 23.0 and <= 32.0
-    adx_min: float = 20.0
+    # V1 band: eligible when ADX >= 23.0 and <= 999.0
+    adx_min: float = 23.0
     adx_max: float = 999.0
-    # V2 overrides (applied by versions/v2/ replay script via object.__setattr__
-    # before importing the V2 strategy/risk modules). Kept here as documentation.
-    adx_rising_min_delta: float = 0.4
-    require_rising_adx: bool = False
-    adx_rising_filter: bool = False               # V3: disabled — rising ADX filter too restrictive
-    trend_alignment_required: bool = False
-    chop_filter_enabled: bool = False
-    chop_start: time = time(11, 30)
-    chop_end: time = time(13, 15)
-    chop_adx_threshold: float = 28.0
     atr_min_points: float = 10.0
     ema_flat_slope_lookback: int = 5
     ema_flat_slope_min_points: float = 1.5
@@ -180,26 +175,9 @@ class StrategyConfig:
     strong_candle_body_to_range_min_pct: float = 0.25
 
     # Max trades per day
-    max_trades_per_day: int = 999
+    max_trades_per_day: int = 10
 
     manual_event_disable: bool = False
-
-    # Trend day filter params (V4.3 FINAL)
-    trend_day_filter: bool = True
-    trend_day_entry_start: time = time(9, 30)
-    trend_day_entry_end: time = time(11, 0)
-    trend_day_max_trades: int = 2
-    trend_day_adx_min: float = 15.0
-    trend_day_fixed_sl: float = 15.0
-    trend_day_target_mult: float = 4.0
-    trend_day_trail_start: float = 12.0
-    trend_day_trail_lock: float = 10.0
-
-    # Option selection (v3 additions)
-    use_delta_selection: bool = True
-    target_delta: float = 0.55
-    enforce_volume_oi: bool = False
-    volume_confirm_mult: float = 1.5
 
 
 # ============================================================
@@ -223,24 +201,16 @@ class TradeManagementConfig:
     target_index_points: float = 10.0
     stop_loss_index_points_cap: float = 3.0   # SL = min(swing_sl, this)
 
-    # ---- V2: ATR-based dynamic stop loss (applied by versions/v2/ replay) ----
-    # SL = max(min_sl_points, atr * atr_multiplier), target = sl * 2 (1:2 R:R).
-    use_atr_stop_loss: bool = False
-    atr_sl_multiplier: float = 1.5
-    min_sl_points: float = 15.0
-
     # Continuous trailing (premium points): after trail_start profit, lock
     # (highest_profit - trail_gap). Step applies on every trail_step gain.
     # Example (rule 1): +10 -> lock +8, then every +2 keep SL 2 pts below high.
-    # DISABLED when profit ladder is enabled (they would fight over stop_loss).
-    enable_trailing_after_breakeven: bool = False
-    trail_start_premium_points: float = 8.0
-    trail_initial_lock_premium_points: float = 6.0
-    breakeven_profit_points: float = 0.0
+    enable_trailing_after_breakeven: bool = True
+    trail_start_premium_points: float = 10.0
+    trail_initial_lock_premium_points: float = 8.0
     trail_gap_premium_points: float = 2.0
     trail_step_premium_points: float = 2.0
-    trail_trigger_premium_points: float = 8.0    # legacy alias
-    trail_lock_premium_points: float = 6.0      # legacy alias
+    trail_trigger_premium_points: float = 10.0   # legacy alias
+    trail_lock_premium_points: float = 8.0      # legacy alias
     trail_step_index_points: float = 2.0         # legacy, unused
 
     sl_order_type: str = "SL-M"                # stop-market for guaranteed fill in live
@@ -262,16 +232,14 @@ class TradeManagementConfig:
     # V1: fixed initial SL; winners managed by continuous trailing (no fixed target exit)
     use_fixed_sl_target: bool = True
     use_fixed_target_exit: bool = False
-    fixed_sl_premium_points: float = 15.0         # V4.3 FINAL: SL = entry - 15 premium points
-    fixed_target_premium_points: float = 60.0     # 4:1 R:R reference distance; target exit off
+    fixed_sl_premium_points: float = 10.0        # SL = entry - 10 premium points
+    fixed_target_premium_points: float = 10.0    # reference distance; target exit off
 
-    # ---- Custom Trail (trail_start=15, lock=10, then every +10 profit SL=prev_target+5) ----
-    # DISABLED - ST trailing performs better
-    enable_custom_trail: bool = False
-    custom_trail_start: float = 15.0
-    custom_trail_initial_lock: float = 10.0
-    custom_trail_step: float = 10.0
-    custom_trail_sl_below_target: float = 5.0
+    # ---- Profit Ladder ----
+    enable_profit_ladder: bool = True
+    ladder_target_step_premium_points: float = 10.0   # +10 each step
+    ladder_sl_below_target_premium_points: float = 5.0  # SL = target - 5 (5 pts trail)
+    ladder_first_target_premium_points: float = 10.0    # first target at +10
 
 
 # ============================================================
@@ -297,24 +265,24 @@ class PositionSizingConfig:
 class RiskConfig:
     daily_loss_limit_pct_of_equity: float = 5.0
     daily_profit_target_pct_of_equity: float = 10.0
-    stop_after_daily_loss_limit: bool = True
+    stop_after_daily_loss_limit: bool = False
     stop_after_daily_profit_target: bool = False
     # Targeted guards (keep opportunity; remove known loss patterns)
     enable_entry_protection_guards: bool = False
     cooldown_after_sl_sec: int = 15 * 60
-    same_contract_cooldown_sec: int = 15 * 60  # V3.2: 15min (was 30min) — more trades = more profit; daily halt catches bad days
+    same_contract_cooldown_sec: int = 15 * 60  # blocks rapid re-entry (loss #8 pattern)
     consecutive_loss_pause_count: int = 2
-    consecutive_loss_pause_sec: int = 45 * 60    # V3: longer pause after consecutive losses
-    max_daily_losses: int = 999                    # V4.3 FINAL: no daily loss halt
-    max_daily_loss_rupees: float = 999999.0        # V4.3 FINAL: no daily loss halt
+    consecutive_loss_pause_sec: int = 30 * 60
+    max_daily_losses: int = 4
+    max_daily_loss_rupees: float = 0.0
     anti_chase_enabled: bool = False
     anti_chase_max_pct_above_recent_avg: float = 5.0
     anti_chase_require_up_candle: bool = True
     option_confirm_enabled: bool = False
     option_confirm_ema_period: int = 3
-    no_progress_exit_enabled: bool = False        # V4.3 FINAL: disabled
-    no_progress_min_profit_points: float = 0.0
-    no_progress_minutes: int = 15
+    no_progress_exit_enabled: bool = False
+    no_progress_min_profit_points: float = 3.0
+    no_progress_minutes: int = 10
     # Opening window: cap to 1 lot until strategy proves open (loss #5/#9 pattern)
     opening_window_end: time = time(9, 30)
     opening_window_max_lots: int = 1
@@ -351,13 +319,13 @@ class LoggingConfig:
 
 
 # ============================================================
-# DASHBORD
+# DASHBOARD
 # ============================================================
 
 @dataclass(frozen=True)
 class DashboardConfig:
-    host: str = "0.0.0.0"
-    port: int = 8767
+    host: str = "127.0.0.1"
+    port: int = 8765
     refresh_interval_sec: float = 2.0
 
 
