@@ -86,7 +86,7 @@ class AngelOneConfig:
 
 @dataclass(frozen=True)
 class CapitalConfig:
-    configured_capital: float = 20000.0   # 20k base capital
+    configured_capital: float = 30000.0   # 30k base capital
     product_type: str = "MIS"               # intraday only
     max_exposure_pct_of_margin: float = 0.90  # never use more than 90% of
                                                # available margin on one trade
@@ -158,9 +158,9 @@ class IndicatorConfig:
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    # V1 band: eligible when ADX >= 23.0 and <= 32.0
+    # V1 band: eligible when ADX >= 23.0 and <= 999.0
     adx_min: float = 23.0
-    adx_max: float = 32.0
+    adx_max: float = 999.0
     atr_min_points: float = 10.0
     ema_flat_slope_lookback: int = 5
     ema_flat_slope_min_points: float = 1.5
@@ -331,7 +331,7 @@ class DashboardConfig:
 class BacktestConfig:
     data_dir: Path = Path.home() / ".nifty_bot" / "backtest_data"
     results_dir: Path = Path.home() / ".nifty_bot" / "backtest_results"
-    starting_equity: float = 20000.0  # Paper trading capital for ₹20,000
+    starting_equity: float = 30000.0  # Paper trading capital for ₹30,000
     commission_per_lot: float = 40.0        # round-trip brokerage + charges estimate
     slippage_points: float = 0.5            # applied to entries/exits in backtest
 
