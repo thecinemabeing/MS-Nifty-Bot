@@ -1,10 +1,13 @@
 """
-Strategy — SuperTrend All Day + Trend Day Quality Filter
-=========================================================
-Primary signal: SuperTrend(10,3) on 15min chart
-- Entry: Price closes above ST line (green) → LONG; below ST line (red) → SHORT
-- Exit: Price closes back across ST line (flip)
-- Trend day filter (ADX>20, vol>1.3x, VWAP+0.5ATR, EMA 9>20>50, MACD expand, ST aligned) as quality gate
+strategy.py
+=============
+Evaluates NIFTY 5-min and 15-min candle data and returns a
+TradeSide signal with entry price, stop-loss and target.
+
+The logic is purely indicator-driven (EMA crossover, ADX trend
+strength, ATR volatility filter, VWAP alignment, volume
+confirmation) and uses only config thresholds so it can be
+tuned without touching code.
 """
 
 from __future__ import annotations
@@ -15,12 +18,12 @@ from config import CONFIG
 from indicators import (
     adx,
     atr,
-    ema_series_full,
-    supertrend,
-    vwap_series,
-    macd,
-    volume_avg_series,
-    is_trend_day,
+    ema_is_flat,
+    ema_series,
+    latest_ema,
+    swing_high,
+    swing_low,
+    vwap_cross_count,
 )
 from logger import get_logger
 from utils import Signal, TradeSide, Candle
@@ -31,8 +34,6 @@ _log = get_logger("strategy")
 class StrategyEngine:
     def __init__(self) -> None:
         self._last_signal_side: TradeSide = TradeSide.NONE
-        self._trend_day_quality: bool = False
-        self._last_st_trend: Optional[bool] = None  # Track ST trend state for flip detection
 
     def evaluate(
         self,
@@ -41,95 +42,129 @@ class StrategyEngine:
         vwap_series: list[float],
         symbol: str = "NIFTY",
     ) -> Signal:
-        # Use 15min candles for SuperTrend (as specified)
-        if len(closed_15m) < 50:
-            return Signal(side=TradeSide.NONE, reason="INSUFFICIENT_15M_DATA")
+        if len(closed_5m) < CONFIG.indicators.ema_slow:
+            return Signal(side=TradeSide.NONE, reason="INSUFFICIENT_DATA")
 
-        current_date = closed_15m[-1].ts.date()
-        current_time = closed_15m[-1].ts.time()
-        from datetime import time as _t
+        closes_5m = [c.close for c in closed_5m]
+        ema20 = latest_ema(closes_5m, CONFIG.indicators.ema_fast)
+        ema50 = latest_ema(closes_5m, CONFIG.indicators.ema_slow)
 
-        # Check trend day quality at 09:20-09:45 (once per day)
-        if _t(9, 20) <= current_time <= _t(9, 45):
-            if getattr(CONFIG.strategy, 'trend_day_filter', False):
-                trend_day, trend_reason = is_trend_day(closed_5m, CONFIG)
-                self._trend_day_quality = trend_day
-                if trend_day:
-                    _log.info(f"TREND DAY QUALITY: PASS at {current_time} - {trend_reason}")
-                else:
-                    _log.info(f"TREND DAY QUALITY: FAIL at {current_time} - {trend_reason}")
+        if ema20 is None or ema50 is None:
+            return Signal(side=TradeSide.NONE, reason="EMA_NOT_READY")
 
-        # Force square-off time - no new entries
-        if current_time >= _t(15, 15):
-            return Signal(side=TradeSide.NONE, reason="FORCE_SQUARE_OFF_TIME")
+        adx_val = adx(closed_5m, CONFIG.indicators.adx_period)
+        adx_threshold = CONFIG.strategy.adx_min
+        if adx_val is None or adx_val < adx_threshold:
+            return Signal(side=TradeSide.NONE, reason="ADX_LOW", confidence_notes=f"adx={adx_val} threshold={adx_threshold}")
 
-        # Get 15min data for SuperTrend
-        closes_15m = [c.close for c in closed_15m]
-        
-        st_period = getattr(CONFIG.indicators, 'supertrend_period', 10)
-        st_mult = getattr(CONFIG.indicators, 'supertrend_multiplier', 3.0)
-        st_vals = supertrend(closed_15m, st_period, st_mult)
-        
-        if not st_vals or st_vals[-1] is None:
-            return Signal(side=TradeSide.NONE, reason="ST_NOT_READY")
+        atr_val = atr(closed_5m, CONFIG.indicators.atr_period)
+        atr_threshold = CONFIG.strategy.atr_min_points
+        if atr_val is None or atr_val < atr_threshold:
+            return Signal(side=TradeSide.NONE, reason="ATR_TOO_LOW", confidence_notes=f"atr={atr_val} threshold={atr_threshold}")
 
-        st_val = st_vals[-1]
-        current_price = closes_15m[-1]
-        st_trend_up = current_price > st_val
+        if ema_is_flat(
+            closes_5m,
+            CONFIG.indicators.ema_fast,
+            CONFIG.strategy.ema_flat_slope_lookback,
+            CONFIG.strategy.ema_flat_slope_min_points,
+        ):
+            return Signal(side=TradeSide.NONE, reason="EMA_FLAT")
 
-        # Detect SuperTrend flip (entry signal)
-        if self._last_st_trend is not None and self._last_st_trend != st_trend_up:
-            # Flip detected - this is our entry signal
-            side = TradeSide.LONG if st_trend_up else TradeSide.SHORT
-            reason = "ST_FLIP_UP" if st_trend_up else "ST_FLIP_DOWN"
-            
-            # Apply trend day quality filter - only take trades if trend day quality is good
-            # OR if not a trend day, require higher ADX
-            adx_val = adx(closed_5m, CONFIG.indicators.adx_period)
-            adx_threshold = CONFIG.strategy.trend_day_adx_min if self._trend_day_quality else CONFIG.strategy.adx_min
-            
-            if adx_val is None or adx_val < adx_threshold:
-                _log.info(f"ST flip ignored: ADX {adx_val:.1f} < threshold {adx_threshold} (trend_quality={self._trend_day_quality})")
+        current_price = closes_5m[-1]
+        ema20_val = ema20
+        ema50_val = ema50
+
+        if ema20_val > ema50_val:
+            trend = "UP"
+        elif ema20_val < ema50_val:
+            trend = "DOWN"
+        else:
+            return Signal(side=TradeSide.NONE, reason="EMA_CROSSOVER_NONE")
+
+        if trend == "UP":
+            if current_price < ema20_val - CONFIG.strategy.pullback_max_distance_from_ema20_points:
+                return Signal(side=TradeSide.NONE, reason="PULLBACK_TOO_FAR", confidence_notes="price too far below EMA20")
+
+            vwap_crosses = vwap_cross_count(closed_5m, vwap_series, CONFIG.strategy.vwap_cross_lookback_bars)
+            if vwap_crosses > CONFIG.strategy.vwap_max_crosses_allowed:
+                return Signal(side=TradeSide.NONE, reason="VWAP_CHOPY", confidence_notes=f"crosses={vwap_crosses}")
+
+            if len(closed_5m) >= 2:
+                prev_close = closed_5m[-2].close
+                curr_close = current_price
+                body = abs(curr_close - prev_close)
+                rng = max(curr_close, prev_close) - min(curr_close, prev_close)
+                if rng > 0 and body / rng < CONFIG.strategy.strong_candle_body_to_range_min_pct:
+                    return Signal(side=TradeSide.NONE, reason="WEAK_CANDLE", confidence_notes=f"body/range={body/rng:.2f}")
+
+            entry_price = current_price
+            if CONFIG.trade_mgmt.use_fixed_sl_target:
+                sl_distance = CONFIG.trade_mgmt.fixed_sl_premium_points
+                target_distance = CONFIG.trade_mgmt.fixed_target_premium_points
             else:
-                atr_val = atr(closed_5m, CONFIG.indicators.atr_period)
-                
-                # Use trend day params if quality pass, else base params
-                if self._trend_day_quality:
-                    sl_distance = CONFIG.strategy.trend_day_fixed_sl
-                    target_distance = CONFIG.strategy.trend_day_fixed_sl * CONFIG.strategy.trend_day_target_mult
-                    trail_start = CONFIG.strategy.trend_day_trail_start
-                    trail_lock = CONFIG.strategy.trend_day_trail_lock
-                else:
-                    sl_distance = CONFIG.trade_mgmt.fixed_sl_premium_points
-                    target_distance = CONFIG.trade_mgmt.fixed_target_premium_points
-                    trail_start = CONFIG.trade_mgmt.trail_start_premium_points
-                    trail_lock = CONFIG.trade_mgmt.trail_initial_lock_premium_points
+                swing_low = min(c.low for c in closed_5m[-5:]) if len(closed_5m) >= 5 else closed_5m[-1].low
+                stop_loss = max(closed_5m[-1].low, swing_low)
+                stop_loss = min(stop_loss, entry_price - CONFIG.trade_mgmt.stop_loss_index_points_cap)
+                sl_distance = entry_price - stop_loss
+                target_distance = sl_distance * 2
 
-                entry_price = current_price
-                stop_loss = entry_price - sl_distance
-                target = entry_price + target_distance
+            # Distances are OPTION PREMIUM points, applied to the index levels
+            # as a placeholder; main.py rebuilds the real premium prices.
+            stop_loss = entry_price - sl_distance
+            target = entry_price + target_distance
 
-                self._last_st_trend = st_trend_up
-                return Signal(
-                    side=side,
-                    reason=reason,
-                    entry_price=entry_price,
-                    stop_loss=round(stop_loss, 2),
-                    target=round(target, 2),
-                    swing_level=round(st_val, 2),
-                    confidence_notes=f"st={st_val:.2f} adx={adx_val:.1f} atr={atr_val:.1f} trend_quality={self._trend_day_quality}",
-                    adx=adx_val,
-                    atr=atr_val,
-                    trend_day=self._trend_day_quality,
-                    trail_start=trail_start,
-                    trail_lock=trail_lock,
-                )
+            return Signal(
+                side=TradeSide.LONG,
+                reason="EMA_BULLISH_CROSSOVER",
+                entry_price=entry_price,
+                stop_loss=round(stop_loss, 2),
+                target=round(target, 2),
+                swing_level=ema20_val,
+                confidence_notes=f"adx={adx_val:.1f} atr={atr_val:.1f} rr=1:1",
+                adx=adx_val,
+                atr=atr_val,
+            )
 
-        # Update last ST trend state
-        self._last_st_trend = st_trend_up
+        else:
+            if current_price > ema20_val + CONFIG.strategy.pullback_max_distance_from_ema20_points:
+                return Signal(side=TradeSide.NONE, reason="PULLBACK_TOO_FAR", confidence_notes="price too far above EMA20")
 
-        # Check for exit on existing position (handled by order_manager via ST trailing)
-        # But we can also signal exit on ST flip against position
-        # This is mainly handled by order_manager's SL at ST line
+            vwap_crosses = vwap_cross_count(closed_5m, vwap_series, CONFIG.strategy.vwap_cross_lookback_bars)
+            if vwap_crosses > CONFIG.strategy.vwap_max_crosses_allowed:
+                return Signal(side=TradeSide.NONE, reason="VWAP_CHOPY", confidence_notes=f"crosses={vwap_crosses}")
 
-        return Signal(side=TradeSide.NONE, reason="NO_FLIP")
+            if len(closed_5m) >= 2:
+                prev_close = closed_5m[-2].close
+                curr_close = current_price
+                body = abs(curr_close - prev_close)
+                rng = max(curr_close, prev_close) - min(curr_close, prev_close)
+                if rng > 0 and body / rng < CONFIG.strategy.strong_candle_body_to_range_min_pct:
+                    return Signal(side=TradeSide.NONE, reason="WEAK_CANDLE", confidence_notes=f"body/range={body/rng:.2f}")
+
+            entry_price = current_price
+            if CONFIG.trade_mgmt.use_fixed_sl_target:
+                sl_distance = CONFIG.trade_mgmt.fixed_sl_premium_points
+                target_distance = CONFIG.trade_mgmt.fixed_target_premium_points
+            else:
+                swing_high = max(c.high for c in closed_5m[-5:]) if len(closed_5m) >= 5 else closed_5m[-1].high
+                stop_loss = max(closed_5m[-1].high, swing_high)
+                stop_loss = max(stop_loss, entry_price + CONFIG.trade_mgmt.stop_loss_index_points_cap)
+                sl_distance = stop_loss - entry_price
+                target_distance = sl_distance * 2
+
+            # Distances are OPTION PREMIUM points, applied to the index levels
+            # as a placeholder; main.py rebuilds the real premium prices.
+            stop_loss = entry_price + sl_distance
+            target = entry_price - target_distance
+
+            return Signal(
+                side=TradeSide.SHORT,
+                reason="EMA_BEARISH_CROSSOVER",
+                entry_price=entry_price,
+                stop_loss=round(stop_loss, 2),
+                target=round(target, 2),
+                swing_level=ema20_val,
+                confidence_notes=f"adx={adx_val:.1f} atr={atr_val:.1f} rr=1:1",
+                adx=adx_val,
+                atr=atr_val,
+            )

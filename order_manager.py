@@ -61,48 +61,6 @@ class OrderManager:
         with self._lock:
             return list(self._positions.values())
 
-    def update_st_trailing_stop(self, symbol: str, st_value: float, current_price: float) -> bool:
-        """Update SuperTrend trailing stop for a position. Returns True if exit triggered."""
-        with self._lock:
-            position = self._positions.get(symbol)
-        if position is None or position.state != PositionState.OPEN:
-            return False
-        
-        # Check for ST flip exit: price crossed ST line
-        if position.side == TradeSide.LONG:
-            # LONG: exit when price falls to/below ST line
-            if current_price <= st_value:
-                _log.info("ST_FLIP_EXIT | symbol=%s | LONG | price=%.2f <= ST=%.2f", symbol, current_price, st_value)
-                self._cancel_sl_and_market_exit(symbol, position, "ST_FLIP_EXIT")
-                return True
-            # Trail SL up to ST line
-            if st_value > position.stop_loss:
-                position.stop_loss = st_value
-                position.st_value = st_value
-                _log.info("ST_TRAIL_UP | symbol=%s | new_sl=%.2f (ST=%.2f)", symbol, st_value, st_value)
-                if position.sl_order_id:
-                    threshold = CONFIG.trade_mgmt.sl_m_slippage_points
-                    if st_value > (position.last_sl_trigger or 0.0) + threshold:
-                        self._cancel_sl_order(symbol, position)
-                        self._place_sl_m_order(symbol, position, st_value)
-        else:  # SHORT
-            # SHORT: exit when price rises to/above ST line
-            if current_price >= st_value:
-                _log.info("ST_FLIP_EXIT | symbol=%s | SHORT | price=%.2f >= ST=%.2f", symbol, current_price, st_value)
-                self._cancel_sl_and_market_exit(symbol, position, "ST_FLIP_EXIT")
-                return True
-            # Trail SL down to ST line
-            if st_value < position.stop_loss:
-                position.stop_loss = st_value
-                position.st_value = st_value
-                _log.info("ST_TRAIL_DOWN | symbol=%s | new_sl=%.2f (ST=%.2f)", symbol, st_value, st_value)
-                if position.sl_order_id:
-                    threshold = CONFIG.trade_mgmt.sl_m_slippage_points
-                    if st_value < (position.last_sl_trigger or 0.0) - threshold:
-                        self._cancel_sl_order(symbol, position)
-                        self._place_sl_m_order(symbol, position, st_value)
-        return False
-
     # ------------------------------------------------------------
     # ENTRY
     # ------------------------------------------------------------
@@ -117,18 +75,13 @@ class OrderManager:
         target: float,
         initial_sl: float,
         entry_adx: float = 0.0,
-        trail_start: float = 0.0,
-        trail_lock: float = 0.0,
-        st_value: float = 0.0,
     ) -> None:
         option_ltp = self._get_ltp(contract.tradingsymbol) or 0.0
         if option_ltp <= 0:
             _log.warning("Cannot enter %s — LTP is 0 or unavailable", contract.tradingsymbol)
             return
 
-        # Buy-only strategy: both CE (bullish) and PE (bearish) are BOUGHT.
-        # A long PE profits when its premium rises (Nifty falls). Never sell.
-        transaction_type = "BUY"
+        transaction_type = "BUY" if side == TradeSide.LONG else "SELL"
 
         position = Position(
             contract=contract,
@@ -141,9 +94,6 @@ class OrderManager:
             initial_sl=initial_sl,
             state=PositionState.ENTRY_REQUESTED,
             entry_adx=entry_adx,
-            trail_start=trail_start,
-            trail_lock=trail_lock,
-            st_value=st_value,
         )
 
         try:
@@ -270,84 +220,21 @@ class OrderManager:
         # MFE/MAE tracking for validation/paper analysis
         position.max_favorable_excursion = max(getattr(position, 'max_favorable_excursion', 0.0) or 0.0, profit)
         position.max_adverse_excursion = max(getattr(position, 'max_adverse_excursion', 0.0) or 0.0, -profit)
-        # V3: No-progress exit — if 20 min pass and ltp is still below entry, exit.
-        # A trade that hasn't moved in our favor after 20 min is likely to chop/reverse.
+        # Optional no-progress exit (disabled by default; path-validate before enabling)
         if getattr(CONFIG.risk, 'no_progress_exit_enabled', False):
             try:
                 mins = (datetime.now() - position.entry_time).total_seconds() / 60.0
-                if mins >= float(getattr(CONFIG.risk, 'no_progress_minutes', 20)) and ltp < position.entry_price:
+                if mins >= float(getattr(CONFIG.risk, 'no_progress_minutes', 10)) and position.max_favorable_excursion < float(getattr(CONFIG.risk, 'no_progress_min_profit_points', 3.0)):
                     self._close_position(symbol, position, ltp, "NO_PROGRESS_EXIT")
                     return
             except Exception:
                 pass
 
-        # ---- Custom Trail (trail_start=15, lock=10, then every +10 profit SL=prev_target+5) ----
-        if CONFIG.trade_mgmt.enable_custom_trail:
-            start = CONFIG.trade_mgmt.custom_trail_start
-            initial_lock = CONFIG.trade_mgmt.custom_trail_initial_lock
-            step = CONFIG.trade_mgmt.custom_trail_step
-            sl_below = CONFIG.trade_mgmt.custom_trail_sl_below_target
-            
-            if not position.custom_trail_active:
-                position.custom_trail_active = True
-                position.custom_trail_next_target = position.entry_price + start
-                position.custom_trail_last_target = position.entry_price
-                position.custom_trail_sl = position.stop_loss
-                _log.info("CUSTOM_TRAIL_START | symbol=%s | entry=%.2f | start=%.1f | lock=%.1f | step=%.1f | sl_below=%.1f",
-                          symbol, position.entry_price, start, initial_lock, step, sl_below)
-            
-            if profit >= 0 and ltp >= position.custom_trail_next_target:
-                hit = position.custom_trail_next_target
-                position.custom_trail_last_target = hit
-                position.custom_trail_next_target = hit + step
-                new_sl = hit - sl_below
-                if new_sl > position.custom_trail_sl:
-                    position.custom_trail_sl = new_sl
-                    position.stop_loss = new_sl
-                    position.trailing_sl_active = True
-                    _log.info(
-                        "CUSTOM_TRAIL_STEP | symbol=%s | target_hit=%.2f | next_target=%.2f | new_sl=%.2f | profit=%.2f",
-                        symbol, hit, position.custom_trail_next_target, new_sl, profit,
-                    )
-                    if position.sl_order_id:
-                        threshold = CONFIG.trade_mgmt.sl_m_slippage_points
-                        if new_sl > (position.last_sl_trigger or 0.0) + threshold:
-                            self._cancel_sl_order(symbol, position)
-                            self._place_sl_m_order(symbol, position, new_sl)
-            
-            # Custom trail SL is the exit trigger
-            if ltp <= position.custom_trail_sl:
-                self._cancel_sl_and_market_exit(symbol, position, "CUSTOM_TRAIL_STOP")
-                return
-
-        # V3: Break-even stop — at +5 profit, move SL to entry+1 (lock 1 pt).
-        # Runs before trailing so trailing can take over at +8.
-        be_pts = getattr(CONFIG.trade_mgmt, "breakeven_profit_points", 0.0)
-        if be_pts > 0 and profit >= be_pts and not position.trailing_sl_active:
-            be_sl = position.entry_price + 1.0
-            if be_sl > position.stop_loss:
-                position.stop_loss = be_sl
-                position.breakeven_active = True
-                _log.info(
-                    "BREAKEVEN_LOCK | symbol=%s | profit=%.2f | be_sl=%.2f | entry=%.2f",
-                    symbol, profit, be_sl, position.entry_price,
-                )
-                if position.sl_order_id:
-                    threshold = CONFIG.trade_mgmt.sl_m_slippage_points
-                    if be_sl > (position.last_sl_trigger or 0.0) + threshold:
-                        self._cancel_sl_order(symbol, position)
-                        self._place_sl_m_order(symbol, position, be_sl)
-
         # Continuous trailing (premium points). Once profit reaches trail_start,
         # lock = highest_favorable_profit - gap, floored at initial lock.
-        # Disabled when the profit ladder is active (they would fight over stop_loss).
-        if (
-            CONFIG.trade_mgmt.enable_trailing_after_breakeven
-            and position.initial_sl > 0
-            and not (CONFIG.trade_mgmt.enable_profit_ladder and position.ladder_active)
-        ):
-            start = getattr(position, "trail_start", 0.0) or getattr(CONFIG.trade_mgmt, "trail_start_premium_points", CONFIG.trade_mgmt.trail_trigger_premium_points)
-            initial_lock = getattr(position, "trail_lock", 0.0) or getattr(CONFIG.trade_mgmt, "trail_initial_lock_premium_points", CONFIG.trade_mgmt.trail_lock_premium_points)
+        if CONFIG.trade_mgmt.enable_trailing_after_breakeven and position.initial_sl > 0:
+            start = getattr(CONFIG.trade_mgmt, "trail_start_premium_points", CONFIG.trade_mgmt.trail_trigger_premium_points)
+            initial_lock = getattr(CONFIG.trade_mgmt, "trail_initial_lock_premium_points", CONFIG.trade_mgmt.trail_lock_premium_points)
             gap = getattr(CONFIG.trade_mgmt, "trail_gap_premium_points", 2.0)
             # track highest favorable profit (persisted field; keep legacy attr for compatibility)
             peak = max(getattr(position, "peak_profit", 0.0) or 0.0, getattr(position, "_peak_profit", 0.0) or 0.0)
@@ -357,9 +244,8 @@ class OrderManager:
             position._peak_profit = peak
             if profit >= start and peak >= start:
                 lock_profit = max(initial_lock, peak - gap)
-                # Buy-only: every position is a long buy, so the walked-up SL is
-                # always entry + lock_profit (premium rising = profit).
-                new_sl_trigger = position.entry_price + lock_profit
+                if position.side == TradeSide.LONG:
+                    new_sl_trigger = position.entry_price + lock_profit
 
                 improved = new_sl_trigger > position.stop_loss
                 if improved:
@@ -399,9 +285,10 @@ class OrderManager:
             if not position.sl_order_id:
                 lock = CONFIG.trade_mgmt.immediate_trail_lock_points
                 if lock > 0:
-                    # Buy-only: every position is a long buy, so the immediate
-                    # SL lock sits ABOVE entry (premium rising = profit).
-                    position.stop_loss = max(position.stop_loss, position.entry_price + lock)
+                    if position.side == TradeSide.LONG:
+                        position.stop_loss = max(position.stop_loss, position.entry_price + lock)
+                    else:
+                        position.stop_loss = min(position.stop_loss, position.entry_price - lock)
                     _log.info("IMMEDIATE_SL_LOCK | symbol=%s | side=%s | new_sl=%.2f | lock_points=%.1f",
                               symbol, position.side.value, position.stop_loss, lock)
                 self._place_sl_order(symbol, position)
@@ -484,9 +371,10 @@ class OrderManager:
 
                 lock = CONFIG.trade_mgmt.immediate_trail_lock_points
                 if lock > 0:
-                    # Buy-only: every position is a long buy, so the immediate
-                    # SL lock sits ABOVE entry (premium rising = profit).
-                    position.stop_loss = max(position.stop_loss, position.entry_price + lock)
+                    if position.side == TradeSide.LONG:
+                        position.stop_loss = max(position.stop_loss, position.entry_price + lock)
+                    else:
+                        position.stop_loss = min(position.stop_loss, position.entry_price - lock)
                     _log.info("IMMEDIATE_SL_LOCK | symbol=%s | side=%s | new_sl=%.2f | lock_points=%.1f",
                               symbol, position.side.value, position.stop_loss, lock)
 
@@ -552,11 +440,12 @@ class OrderManager:
 
     def _place_sl_order(self, symbol: str, position: Position) -> None:
         sl_offset = CONFIG.trade_mgmt.sl_limit_offset_points
-        # Buy-only strategy: every position is a long buy (CE or PE), so the SL
-        # exit is always a sell-limit placed ABOVE the trigger (fills as price
-        # falls to the stop). Same shape for both option types.
-        sl_trigger = position.stop_loss
-        sl_limit = sl_trigger + sl_offset
+        if position.side == TradeSide.LONG:
+            sl_trigger = position.stop_loss
+            sl_limit = sl_trigger + sl_offset
+        else:
+            sl_trigger = position.stop_loss
+            sl_limit = sl_trigger - sl_offset
 
         order_type = CONFIG.trade_mgmt.sl_order_type
 
@@ -609,8 +498,7 @@ class OrderManager:
 
         sl_offset = CONFIG.trade_mgmt.sl_limit_offset_points
         new_trigger = round(position.stop_loss, 2)
-        # Buy-only: SL exit is always a sell-limit placed above the trigger.
-        new_limit = round(new_trigger + sl_offset, 2)
+        new_limit = round(new_trigger + sl_offset, 2) if position.side == TradeSide.LONG else round(new_trigger - sl_offset, 2)
 
         try:
             order_type = CONFIG.trade_mgmt.sl_order_type
@@ -739,9 +627,10 @@ class OrderManager:
 
             transaction_type = "SELL"
             buffer_pct = CONFIG.trade_mgmt.exit_limit_buffer_pct
-            # Buy-only: every position is a long buy, so the exit limit sits
-            # BELOW the target price (fills as premium falls). Same for CE/PE.
-            limit_price = round(exit_price * (1 - buffer_pct), 2)
+            limit_price = round(
+                exit_price * (1 - buffer_pct) if position.side == TradeSide.LONG else exit_price * (1 + buffer_pct),
+                2,
+            )
             _log.info(
                 "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=LIMIT price=%.2f trigger_price=None product=%s exchange=%s caller=_close_position reason=%s",
                 symbol, transaction_type, position.quantity, limit_price, CONFIG.capital.product_type, CONFIG.instrument.option_exchange, reason,
@@ -996,9 +885,9 @@ class OrderManager:
     # ------------------------------------------------------------
 
     def _compute_pnl(self, position: Position, exit_price: float) -> float:
-        # Buy-only strategy: both CE and PE are long buys, so P&L is always
-        # (exit - entry) * qty. Premium rising = profit for either option type.
-        return (exit_price - position.entry_price) * position.quantity
+        if position.side == TradeSide.LONG:
+            return (exit_price - position.entry_price) * position.quantity
+        return (position.entry_price - exit_price) * position.quantity
 
     def _get_order_status(self, order_id: str) -> Optional[str]:
         try:
@@ -1345,9 +1234,7 @@ class OrderManager:
                 position.stop_loss = new_trigger
                 self._modify_sl_order(symbol, position)
         else:
-            # Buy-only: PE positions are also long buys, so they use the same
-            # SL-below-entry shape as CE. Kept for safety (no-op in practice).
-            if order_trigger < position.stop_loss - 1e-6:
+            if order_trigger > position.stop_loss + 1e-6:
                 _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | reason=SL_TRAILING_BEHIND order_trigger=%.2f current_sl=%.2f", symbol, order_trigger, position.stop_loss)
                 new_trigger = round(position.stop_loss, 2)
                 position.stop_loss = new_trigger

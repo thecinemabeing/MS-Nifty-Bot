@@ -145,12 +145,6 @@ class TradeSide(str, Enum):
     SHORT = "SHORT"
     NONE = "NONE"
 
-    @property
-    def display(self) -> str:
-        if self in (TradeSide.LONG, TradeSide.SHORT):
-            return "BUY"
-        return self.value
-
 
 @dataclass
 class Signal:
@@ -163,9 +157,6 @@ class Signal:
     confidence_notes: str = ""
     adx: float = 0.0
     atr: float = 0.0
-    trend_day: bool = False
-    trail_start: float = 0.0
-    trail_lock: float = 0.0
 
 
 @dataclass
@@ -213,22 +204,9 @@ class Position:
     exit_avg_price: float = 0.0
     exit_requested_at: Optional[str] = None
     exit_filled_at: Optional[str] = None
-    exit_market_fallback_used: bool = False
-    exit_fallback_quantity: int = 0
+    last_reconciled_at: Optional[str] = None
     exit_limit_order_id: Optional[str] = None
-    # ---- Profit ladder state (Option A) ----
-    ladder_active: bool = False
-    ladder_last_target_hit: float = 0.0
-    ladder_target: float = 0.0
     exit_market_fallback_used: bool = False
     exit_fallback_quantity: int = 0
     entry_requested_at: Optional[str] = None
     entry_adx: float = 0.0
-    trail_start: float = 0.0
-    trail_lock: float = 0.0
-    st_value: float = 0.0
-    # ---- Custom Trail state ----
-    custom_trail_active: bool = False
-    custom_trail_next_target: float = 0.0
-    custom_trail_last_target: float = 0.0
-    custom_trail_sl: float = 0.0

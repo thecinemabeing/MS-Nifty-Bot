@@ -235,6 +235,12 @@ class TradeManagementConfig:
     fixed_sl_premium_points: float = 10.0        # SL = entry - 10 premium points
     fixed_target_premium_points: float = 10.0    # reference distance; target exit off
 
+    # ---- Profit Ladder ----
+    enable_profit_ladder: bool = True
+    ladder_target_step_premium_points: float = 10.0   # +10 each step
+    ladder_sl_below_target_premium_points: float = 5.0  # SL = target - 5 (5 pts trail)
+    ladder_first_target_premium_points: float = 10.0    # first target at +10
+
 
 # ============================================================
 # POSITION SIZING / MARGIN

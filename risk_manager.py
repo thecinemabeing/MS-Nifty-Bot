@@ -100,19 +100,17 @@ class RiskManager:
         return True, "OK"
 
     def can_enter_symbol(self, tradingsymbol: str, strike: Optional[int] = None, option_type: Optional[str] = None) -> tuple[bool, str]:
-        # Same-contract cooldown is ALWAYS enforced when configured (it is the
-        # mechanism that stops churn like today's 3x 25300CE in 40 min). It does
-        # not depend on the broader entry-protection guard flag.
-        key = f"{tradingsymbol}|{strike or ''}|{option_type or ''}"
-        cooldown = self._cooldowns.get(key) or self._cooldowns.get(tradingsymbol)
-        if cooldown:
-            now = self._now_ts()
-            if now < cooldown.until_ts:
-                remaining = int(cooldown.until_ts - now)
-                return False, f"{cooldown.reason}({remaining}s)"
-            return True, "OK"
         if not CONFIG.risk.enable_entry_protection_guards:
             return True, "OK"
+        key = f"{tradingsymbol}|{strike or ''}|{option_type or ''}"
+        cooldown = self._cooldowns.get(key) or self._cooldowns.get(tradingsymbol)
+        if not cooldown:
+            return True, "OK"
+        now = self._now_ts()
+        if now < cooldown.until_ts:
+            remaining = int(cooldown.until_ts - now)
+            return False, f"{cooldown.reason}({remaining}s)"
+        return True, "OK"
 
     def record_trade_result(self, pnl: float, tradingsymbol: str = "", reason: str = "", strike: Optional[int] = None, option_type: Optional[str] = None) -> None:
         trade_num = self.stats.trades_taken + 1
@@ -133,10 +131,12 @@ class RiskManager:
             self.stats.consecutive_losses = 0
 
         # Targeted 15-min same-contract cooldown: blocks rapid re-entry after SL/fast loss (#8 pattern).
-        # Always enforced when configured — independent of the broader guard flag.
         sec = int(getattr(CONFIG.risk, "same_contract_cooldown_sec", 0) or 0)
-        is_sl_loss = pnl < 0 and ("SL" in (reason or "").upper() or "STOP_LOSS" in (reason or "").upper())
-        if sec > 0 and tradingsymbol and is_sl_loss:
+        is_loss_exit = pnl < 0 and ("SL" in (reason or "").upper() or "STOP_LOSS" in (reason or "").upper() or "FORCE" not in (reason or "").upper() or sec > 0)
+        if CONFIG.risk.enable_entry_protection_guards:
+            sec = sec or int(CONFIG.risk.cooldown_after_sl_sec or 0)
+            is_loss_exit = pnl < 0 and ("SL" in (reason or "").upper() or "STOP_LOSS" in (reason or "").upper())
+        if sec > 0 and tradingsymbol and (pnl < 0):
             now = self._now_ts()
             cooldown = _SymbolCooldown(until_ts=now + sec, reason="SAME_CONTRACT_COOLDOWN", strike=strike, option_type=option_type)
             self._cooldowns[tradingsymbol] = cooldown
@@ -181,71 +181,3 @@ class RiskManager:
         self._pause_reason = ""
         self._halted_for_day = False
         self._halt_reason = ""
-
-    def rebuild_today_from_journal(self, trade_date) -> int:
-        """Repopulate today's counters from trades.jsonl EXIT records.
-
-        Called at startup so the dashboard shows the full day's P&L
-        even after a mid-day restart (in-memory counters would otherwise
-        be zero). Replays the same bookkeeping as record_trade_result
-        so risk guards stay consistent. Returns number of trades replayed.
-        """
-        try:
-            from trade_journal import _get_log_dir
-            import json as _json
-            from datetime import datetime as _dt
-            path = _get_log_dir() / "trades.jsonl"
-            if not path.exists():
-                return 0
-            count = 0
-            with open(path) as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = _json.loads(line)
-                    except Exception:
-                        continue
-                    if rec.get("event") != "EXIT" or "pnl" not in rec:
-                        continue
-                    ts_str = rec.get("ts") or rec.get("exit_time") or ""
-                    if not ts_str:
-                        continue
-                    try:
-                        rec_dt = _dt.fromisoformat(str(ts_str).replace("Z", "+00:00"))
-                    except Exception:
-                        continue
-                    if rec_dt.date() != trade_date:
-                        continue
-                    pnl = float(rec.get("pnl", 0))
-                    reason = rec.get("reason", "")
-                    sym = rec.get("symbol", "")
-                    strike = rec.get("strike")
-                    opt = rec.get("option_type")
-                    # Replay bookkeeping without re-issuing cooldown logs.
-                    self.stats.trades_taken += 1
-                    self._daily_pnl += pnl
-                    self.stats.realized_pnl += pnl
-                    if self.stats.trades_taken == 1:
-                        self._first_trade_was_loss = pnl < 0
-                    if pnl > 0:
-                        self.stats.wins += 1
-                        self.stats.consecutive_losses = 0
-                    elif pnl < 0:
-                        self.stats.losses += 1
-                        self.stats.consecutive_losses += 1
-                    else:
-                        self.stats.consecutive_losses = 0
-                    sec = int(getattr(CONFIG.risk, "same_contract_cooldown_sec", 0) or 0)
-                    if sec > 0 and sym and pnl < 0:
-                        now = self._now_ts()
-                        cd = _SymbolCooldown(until_ts=now + sec, reason="SAME_CONTRACT_COOLDOWN", strike=strike, option_type=opt)
-                        self._cooldowns[sym] = cd
-                        self._cooldowns[f"{sym}|{strike or ''}|{opt or ''}"] = cd
-                    count += 1
-            _log.info("Rebuilt today counters from journal: %d trades, daily_pnl=%.2f", count, self._daily_pnl)
-            return count
-        except Exception:
-            _log.exception("rebuild_today_from_journal failed")
-            return 0
