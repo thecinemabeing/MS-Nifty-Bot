@@ -184,15 +184,79 @@ def send_daily_report_telegram() -> None:
     summary = report.get(today_str)
     if not summary:
         return
-    text = (
-        f"Daily Report {today_str}\n"
-        f"Trades: {summary['trades_count']} ({summary['wins']}W/{summary['losses']}L)\n"
-        f"Net PnL: Rs.{summary['net_pnl']:,.2f}\n"
-        f"Charges: Rs.{summary.get('charges', 0):,.2f}\n"
-        f"Net After Charges: Rs.{summary.get('net_after_charges', 0):,.2f}\n"
-        f"WinRate: {summary['win_rate_pct']}%"
-    )
-    send_telegram_alert("DAILY_REPORT", text)
+    
+    exit_trades = [t for t in summary['trades'] if t.get('event') == 'EXIT']
+    
+    # Build single message
+    lines = [
+        f"📊 DAILY REPORT {today_str}",
+        f"━━━━━━━━━━━━━━━━━━",
+        f"Total Trades: {summary['trades_count']} ({summary['wins']}W / {summary['losses']}L)",
+        f"Net PnL: ₹{summary['net_pnl']:,.2f}",
+        f"Charges (est.): ₹{summary.get('charges', 0):,.2f}",
+        f"Net After Charges: ₹{summary.get('net_after_charges', 0):,.2f}",
+        f"Win Rate: {summary['win_rate_pct']}%",
+        f"",
+    ]
+    
+    for i, t in enumerate(exit_trades, 1):
+        side_emoji = "📈" if t.get('side') == 'LONG' else "📉"
+        outcome = "✅" if (t.get('pnl') or 0) > 0 else "❌"
+        symbol = t.get('symbol', '?')
+        strike = t.get('strike', '?')
+        opt_type = t.get('option_type', '?')
+        qty = t.get('quantity', 0)
+        entry = t.get('entry_price', 0)
+        exit_p = t.get('exit_price', 0)
+        pnl = t.get('pnl', 0)
+        reason = t.get('reason', '?')
+        entry_time = t.get('entry_time', '?')
+        exit_time = t.get('exit_time', '?')
+        
+        try:
+            et = entry_time.split('T')[1][:5] if 'T' in entry_time else entry_time
+            xt = exit_time.split('T')[1][:5] if 'T' in exit_time else exit_time
+        except:
+            et = entry_time
+            xt = exit_time
+        
+        premium_pts = exit_p - entry
+        index_pts_est = abs(premium_pts / 0.55)
+        
+        lines.append(
+            f"{i}. {side_emoji} {symbol} {outcome} [{reason}]\n"
+            f"   {strike} {opt_type} | Qty: {qty}\n"
+            f"   ⏰ {et} → {xt}\n"
+            f"   💰 Premium: ₹{entry:.2f} → ₹{exit_p:.2f} ({premium_pts:+.2f} pts)\n"
+            f"   📊 Index (est.): {index_pts_est:.1f} pts\n"
+            f"   💵 PnL: ₹{pnl:,.2f}"
+        )
+    
+    lines.append(f"")
+    lines.append(f"━━━━━━━━━━━━━━━━━━")
+    lines.append(f"🏁 SESSION TOTAL: ₹{summary['net_pnl']:,.2f} | Trades: {summary['trades_count']} | Win%: {summary['win_rate_pct']}%")
+    
+    text = "\n".join(lines)
+    
+    # Telegram limit is 4096 chars; split if needed
+    if len(text) <= 4000:
+        send_telegram_alert("DAILY_REPORT", text)
+    else:
+        # Split into chunks
+        chunks = []
+        current = ""
+        for line in lines:
+            if len(current) + len(line) + 1 > 3900:
+                chunks.append(current)
+                current = line + "\n"
+            else:
+                current += line + "\n"
+        if current:
+            chunks.append(current)
+        
+        for i, chunk in enumerate(chunks):
+            prefix = f"📊 DAILY REPORT {today_str} ({i+1}/{len(chunks)})\n" if i > 0 else ""
+            send_telegram_alert("DAILY_REPORT", prefix + chunk)
 
 
 def main() -> None:

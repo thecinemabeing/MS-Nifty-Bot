@@ -163,3 +163,7 @@ class CandleStore:
             if state.closed:
                 return state.closed[-1].close
             return None
+
+    def get_latest_spot(self, spot_token: int) -> Optional[float]:
+        """Get latest NIFTY spot price from 5-min candles."""
+        return self.get_last_price(spot_token, CONFIG.session.primary_timeframe_min)

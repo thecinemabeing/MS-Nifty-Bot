@@ -284,6 +284,19 @@ class TradingBot:
             return
 
         today_str = datetime.now().date().isoformat()
+        now = datetime.now()
+        # Check for market close (3:30 PM IST) to send daily report
+        market_close_triggered = (now.hour == 15 and now.minute >= 30) or (now.hour > 15)
+        
+        if market_close_triggered and self._last_daily_report_date != today_str:
+            try:
+                daily_report.save_daily_report()
+                daily_report.send_daily_report_telegram()
+                self._last_daily_report_date = today_str
+                _log.info("Daily report sent at market close for %s", today_str)
+            except Exception:
+                _log.exception("Failed to process daily report at market close for %s", today_str)
+
         if not is_market_open():
             if self._last_daily_report_date != today_str:
                 try:
@@ -488,19 +501,56 @@ class TradingBot:
 
     def _on_position_exit(self, symbol: str, result) -> None:
         self._unsubscribe_active_option()
-        pos = self.order_mgr.get_position(symbol) if hasattr(self.order_mgr, 'get_position') else None
+        pos = self.order_mgr.get_position(symbol)
         strike = getattr(getattr(pos, 'contract', None), 'strike', None)
         opt_type = getattr(getattr(pos, 'contract', None), 'option_type', None)
-        self.risk.record_trade_result(result.pnl, tradingsymbol=symbol, reason=getattr(result, 'reason', ''), strike=strike, option_type=opt_type)
+        side = getattr(pos, 'side', None)
+        entry_premium = getattr(pos, 'entry_price', 0)
+        quantity = getattr(pos, 'quantity', 0)
+        entry_time = getattr(pos, 'entry_time', None)
+        exit_premium = result.exit_price
+        exit_reason = getattr(result, 'reason', 'UNKNOWN')
+
+        # Estimate NIFTY spot at entry/exit from premium movement
+        # For ATM options: 1 index point ≈ 0.5-0.7 premium points (delta ~0.5-0.6)
+        delta_est = 0.55
+        premium_move = exit_premium - entry_premium
+        index_move_est = premium_move / delta_est if side == TradeSide.LONG else -premium_move / delta_est
+        entry_spot_est = self.candles.get_latest_spot(self.spot_token) or 0  # Current spot as proxy
+        exit_spot_est = entry_spot_est + index_move_est
+
+        self.risk.record_trade_result(result.pnl, tradingsymbol=symbol, reason=exit_reason, strike=strike, option_type=opt_type)
         if CONFIG.mode != TradingMode.LIVE:
             self.risk.equity += result.pnl
             self.margin_mgr.update_paper_equity(self.risk.equity)
-        # Send detailed trade summary to telegram
+
+        # Detailed trade summary for Telegram
         total_trades = self.risk.stats.trades_taken
         win_rate = self.risk.win_rate()
         daily_pnl = self.risk.stats.realized_pnl
-        mfe = getattr(getattr(self.order_mgr, '_last_exit_metrics', {}), 'get', lambda *_: None)('mfe') if False else ''
-        msg = f"{symbol} | PnL: ₹{result.pnl:.2f} | Reason: {getattr(result,'reason','')} | Trades Today: {total_trades} | Daily PnL: ₹{daily_pnl:.2f} | WinRate: {win_rate:.1f}%"
+
+        premium_pts = exit_premium - entry_premium
+        index_pts_est = abs(premium_pts / delta_est)
+        direction = "📈" if side == TradeSide.LONG else "📉"
+        outcome = "✅ WIN" if result.pnl > 0 else "❌ LOSS"
+
+        msg = (
+            f"{direction} {symbol} {outcome}\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"Side: {side.value if side else '?'} | Strike: {strike} {opt_type}\n"
+            f"Qty: {quantity} | Reason: {exit_reason}\n"
+            f"\n"
+            f"📊 NIFTY SPOT (est.):\n"
+            f"   Entry: {entry_spot_est:.0f} | Exit: {exit_spot_est:.0f}\n"
+            f"   Move: {index_pts_est:.1f} pts {'↑' if side == TradeSide.LONG else '↓'}\n"
+            f"\n"
+            f"💰 OPTION PREMIUM:\n"
+            f"   Entry: ₹{entry_premium:.2f} | Exit: ₹{exit_premium:.2f}\n"
+            f"   Move: {premium_pts:+.2f} pts\n"
+            f"\n"
+            f"💵 PnL: ₹{result.pnl:.2f}\n"
+            f"📈 Trades Today: {total_trades} | Daily PnL: ₹{daily_pnl:.2f} | WinRate: {win_rate:.1f}%"
+        )
         send_telegram_alert("POSITION_CLOSE", msg)
         dashboard.update_state(
             position=None, current_pnl=0, daily_pnl=round(self.risk.stats.realized_pnl, 2),
@@ -565,6 +615,16 @@ class TradingBot:
         state = self.order_mgr.export_session_state()
         if not state:
             return
+        # Add risk manager stats to session state
+        state["risk_stats"] = {
+            "trades_taken": self.risk.stats.trades_taken,
+            "wins": self.risk.stats.wins,
+            "losses": self.risk.stats.losses,
+            "consecutive_losses": self.risk.stats.consecutive_losses,
+            "daily_pnl": self.risk._daily_pnl,
+            "realized_pnl": self.risk.stats.realized_pnl,
+            "first_trade_was_loss": self.risk._first_trade_was_loss,
+        }
         path = CONFIG.killswitch.session_state_path
         try:
             import json
@@ -582,6 +642,20 @@ class TradingBot:
             data = json.loads(path.read_text(encoding="utf-8"))
             self.order_mgr.import_session_state(data)
             _log.info("Session state restored (%d positions)", len(data.get("positions", [])))
+            
+            # Restore risk manager stats
+            risk_stats = data.get("risk_stats", {})
+            if risk_stats:
+                self.risk.stats.trades_taken = risk_stats.get("trades_taken", 0)
+                self.risk.stats.wins = risk_stats.get("wins", 0)
+                self.risk.stats.losses = risk_stats.get("losses", 0)
+                self.risk.stats.consecutive_losses = risk_stats.get("consecutive_losses", 0)
+                self.risk._daily_pnl = risk_stats.get("daily_pnl", 0.0)
+                self.risk.stats.realized_pnl = risk_stats.get("realized_pnl", 0.0)
+                self.risk._first_trade_was_loss = risk_stats.get("first_trade_was_loss", False)
+                _log.info("Risk stats restored: trades=%d wins=%d losses=%d daily_pnl=%.2f realized_pnl=%.2f", 
+                          self.risk.stats.trades_taken, self.risk.stats.wins, self.risk.stats.losses, self.risk._daily_pnl, self.risk.stats.realized_pnl)
+            
             for pos in self.order_mgr.get_open_positions():
                 try:
                     self.kite.add_subscription(pos.contract.instrument_token)
@@ -724,13 +798,14 @@ class TradingBot:
             pass
         try:
             daily_report.save_daily_report()
+            daily_report.send_daily_report_telegram()
             report = daily_report.build_daily_report()
             today_str = datetime.now().date().isoformat()
             summary = report.get(today_str)
             if summary:
                 _log.info("Day complete: PnL=%.2f Trades=%d WinRate=%.1f%%",
                           summary["net_pnl"], summary["trades_count"], summary["win_rate_pct"])
-            _log.info("Final daily report saved on shutdown")
+            _log.info("Final daily report saved and sent on shutdown")
         except Exception:
             _log.exception("Failed to save daily report on shutdown")
         try:

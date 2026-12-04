@@ -61,6 +61,10 @@ class OrderManager:
         with self._lock:
             return list(self._positions.values())
 
+    def get_position(self, symbol: str) -> Position | None:
+        with self._lock:
+            return self._positions.get(symbol)
+
     # ------------------------------------------------------------
     # ENTRY
     # ------------------------------------------------------------
@@ -246,8 +250,10 @@ class OrderManager:
                 lock_profit = max(initial_lock, peak - gap)
                 if position.side == TradeSide.LONG:
                     new_sl_trigger = position.entry_price + lock_profit
-
-                improved = new_sl_trigger > position.stop_loss
+                    improved = new_sl_trigger > position.stop_loss
+                else:
+                    new_sl_trigger = position.entry_price - lock_profit
+                    improved = new_sl_trigger < position.stop_loss
                 if improved:
                     position.stop_loss = new_sl_trigger
                     position.trailing_sl_active = True
@@ -257,21 +263,34 @@ class OrderManager:
                     )
                     if position.sl_order_id:
                         threshold = CONFIG.trade_mgmt.sl_m_slippage_points
-                        if new_sl_trigger > (position.last_sl_trigger or 0.0) + threshold:
+                        if position.side == TradeSide.LONG:
+                            trigger_improved = new_sl_trigger > (position.last_sl_trigger or 0.0) + threshold
+                        else:
+                            trigger_improved = new_sl_trigger < (position.last_sl_trigger or 0.0) - threshold
+                        if trigger_improved:
                             self._cancel_sl_order(symbol, position)
                             self._place_sl_m_order(symbol, position, new_sl_trigger)
 
-        # Bought option: SL breached if premium falls to/below SL
-        if ltp <= position.stop_loss:
+        # SL breached: LONG -> premium falls to/below SL; SHORT -> premium rises to/above SL
+        if position.side == TradeSide.LONG:
+            sl_hit = ltp <= position.stop_loss
+        else:
+            sl_hit = ltp >= position.stop_loss
+        if sl_hit:
             self._cancel_sl_and_market_exit(symbol, position, "STOP_LOSS_TOUCH")
             return
 
         # Fixed target exit only when explicitly enabled; otherwise continuous
         # trailing manages profit-taking via SL.
-        if CONFIG.trade_mgmt.use_fixed_target_exit and position.target > 0 and ltp >= position.target:
-            should_exit = True
-            reason = "TARGET_REACHED"
-            exit_price = ltp
+        if CONFIG.trade_mgmt.use_fixed_target_exit and position.target > 0:
+            if position.side == TradeSide.LONG:
+                target_hit = ltp >= position.target
+            else:
+                target_hit = ltp <= position.target
+            if target_hit:
+                should_exit = True
+                reason = "TARGET_REACHED"
+                exit_price = ltp
 
         if should_exit:
             self._close_position(symbol, position, exit_price, reason)
@@ -450,15 +469,16 @@ class OrderManager:
         order_type = CONFIG.trade_mgmt.sl_order_type
 
         try:
+            exit_txn = "SELL" if position.side == TradeSide.LONG else "BUY"
             if order_type == "SL-M":
                 _log.info(
                     "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL-M trigger_price=%.2f product=%s exchange=%s caller=_place_sl_order",
-                    symbol, "SELL", position.quantity, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
+                    symbol, exit_txn, position.quantity, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
                 )
                 sl_order_id = self.kite.place_order(
                     tradingsymbol=symbol,
                     exchange=CONFIG.instrument.option_exchange,
-                    transaction_type="SELL",
+                    transaction_type=exit_txn,
                     quantity=position.quantity,
                     product=CONFIG.capital.product_type,
                     order_type="SL-M",
@@ -467,12 +487,12 @@ class OrderManager:
             else:
                 _log.info(
                     "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL price=%.2f trigger_price=%.2f product=%s exchange=%s caller=_place_sl_order",
-                    symbol, "SELL", position.quantity, sl_limit, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
+                    symbol, exit_txn, position.quantity, sl_limit, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
                 )
                 sl_order_id = self.kite.place_order(
                     tradingsymbol=symbol,
                     exchange=CONFIG.instrument.option_exchange,
-                    transaction_type="SELL",
+                    transaction_type=exit_txn,
                     quantity=position.quantity,
                     product=CONFIG.capital.product_type,
                     order_type="SL",
@@ -507,7 +527,7 @@ class OrderManager:
                 order_id=position.sl_order_id,
                 tradingsymbol=symbol,
                 exchange=CONFIG.instrument.option_exchange,
-                transaction_type="SELL",
+                transaction_type="SELL" if position.side == TradeSide.LONG else "BUY",
                 quantity=position.quantity,
                 product=CONFIG.capital.product_type,
                 order_type=order_type,
@@ -531,7 +551,7 @@ class OrderManager:
             _log.exception("Failed to modify SL order for %s", symbol)
 
     def _place_sl_m_order(self, symbol: str, position: Position, trigger_price: float) -> None:
-        transaction_type = "SELL"
+        transaction_type = "SELL" if position.side == TradeSide.LONG else "BUY"
         try:
             _log.info(
                 "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL-M trigger_price=%.2f product=%s exchange=%s caller=_place_sl_m_order",
@@ -625,7 +645,7 @@ class OrderManager:
                         _log.info("Exit already pending for %s order_id=%s", symbol, position.exit_order_id)
                         return
 
-            transaction_type = "SELL"
+            transaction_type = "SELL" if position.side == TradeSide.LONG else "BUY"
             buffer_pct = CONFIG.trade_mgmt.exit_limit_buffer_pct
             limit_price = round(
                 exit_price * (1 - buffer_pct) if position.side == TradeSide.LONG else exit_price * (1 + buffer_pct),
@@ -1422,7 +1442,7 @@ class OrderManager:
             _log.warning("Cannot send MARKET fallback for %s: cannot send exit", symbol)
             return
 
-        transaction_type = "SELL"
+        transaction_type = "SELL" if position.side == TradeSide.LONG else "BUY"
         order_kwargs = dict(
             tradingsymbol=symbol,
             exchange=CONFIG.instrument.option_exchange,

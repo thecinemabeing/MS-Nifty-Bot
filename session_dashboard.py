@@ -415,8 +415,13 @@ class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def start_session_dashboard() -> ThreadingHTTPServer:
+def start_session_dashboard() -> ThreadingHTTPServer | None:
     global _SERVER
+    import os
+    # Skip session dashboard on Railway (only one PORT per service)
+    if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("PORT"):
+        _log.info("Skipping session dashboard on Railway (single PORT)")
+        return None
     host = CONFIG.dashboard.host
     start_port = CONFIG.dashboard.port + 1  # different port from main dashboard
     bound_port = start_port

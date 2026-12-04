@@ -170,8 +170,14 @@ class _DashboardServer(ThreadingHTTPServer):
 
 
 def start_dashboard() -> ThreadingHTTPServer:
-    host = CONFIG.dashboard.host
-    start_port = CONFIG.dashboard.port
+    import os
+    host = os.getenv("HOST", CONFIG.dashboard.host)
+    # Railway sets PORT env var; use it if available
+    railway_port = os.getenv("PORT")
+    if railway_port:
+        start_port = int(railway_port)
+    else:
+        start_port = CONFIG.dashboard.port
     server = None
     bound_port = start_port
     for port in range(start_port, start_port + 20):

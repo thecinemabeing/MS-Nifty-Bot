@@ -175,7 +175,7 @@ class StrategyConfig:
     strong_candle_body_to_range_min_pct: float = 0.25
 
     # Max trades per day
-    max_trades_per_day: int = 10
+    max_trades_per_day: int = 9999
 
     manual_event_disable: bool = False
 
@@ -324,7 +324,7 @@ class LoggingConfig:
 
 @dataclass(frozen=True)
 class DashboardConfig:
-    host: str = "127.0.0.1"
+    host: str = "0.0.0.0"
     port: int = 8765
     refresh_interval_sec: float = 2.0
 
