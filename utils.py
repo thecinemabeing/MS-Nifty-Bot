@@ -184,6 +184,8 @@ class Position:
     finalized: bool = False
     highest_favorable_price: float = 0.0
     peak_profit: float = 0.0
+    ladder_next_target: float = 0.0  # premium level that triggers next ladder step-up
+    ladder_step_count: int = 0
     max_favorable_excursion: float = 0.0  # MFE in premium points (bought option)
     max_adverse_excursion: float = 0.0    # MAE in premium points (bought option)
     sl_order_id: Optional[str] = None

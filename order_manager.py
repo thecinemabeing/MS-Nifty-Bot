@@ -50,6 +50,66 @@ class OrderManager:
     def _is_paper_mode(self) -> bool:
         return CONFIG.mode == TradingMode.PAPER
 
+    def _ladder_enabled(self) -> bool:
+        return bool(getattr(CONFIG.trade_mgmt, "enable_profit_ladder", False))
+
+    def _entry_txn(self, side: TradeSide) -> str:
+        if self._ladder_enabled():
+            return "BUY"
+        return "BUY" if side == TradeSide.LONG else "SELL"
+
+    def _exit_txn(self, position: Position) -> str:
+        if self._ladder_enabled():
+            return "SELL"
+        return "SELL" if position.side == TradeSide.LONG else "BUY"
+
+    def _update_profit_ladder(self, symbol: str, position: Position, ltp: float) -> None:
+        """Profit ladder in premium points (bought option, both sides uniform).
+
+        Mirrors backtest.py exactly: initial SL = entry - sl_below (5),
+        first target = entry + first_target (10); every target touch steps
+        the target up by `step` (10) and sets SL = new_target - sl_below.
+        Only the SL (or force square-off) exits the trade.
+        """
+        tm = CONFIG.trade_mgmt
+        step = tm.ladder_target_step_premium_points
+        sl_below = tm.ladder_sl_below_target_premium_points
+        first = tm.ladder_first_target_premium_points
+
+        if position.ladder_next_target <= 0:
+            init_sl = position.entry_price - sl_below
+            if position.stop_loss > init_sl:
+                # Restored after a step-up: current target sits sl_below above SL.
+                position.ladder_next_target = position.stop_loss + sl_below
+                if step:
+                    position.ladder_step_count = 1 + round((position.ladder_next_target - position.entry_price - first) / step)
+                else:
+                    position.ladder_step_count = 1
+            else:
+                position.ladder_next_target = position.entry_price + first
+                position.ladder_step_count = 1
+
+        stepped = False
+        while ltp >= position.ladder_next_target:
+            position.ladder_step_count += 1
+            position.ladder_next_target += step
+            new_sl = position.ladder_next_target - sl_below
+            if new_sl > position.stop_loss:
+                position.stop_loss = new_sl
+                stepped = True
+
+        if stepped:
+            position.trailing_sl_active = True
+            _log.info(
+                "LADDER_STEP_UP | symbol=%s | step=%d | next_target=%.2f | new_sl=%.2f | ltp=%.2f",
+                symbol, position.ladder_step_count, position.ladder_next_target, position.stop_loss, ltp,
+            )
+            if position.sl_order_id:
+                threshold = CONFIG.trade_mgmt.sl_m_slippage_points
+                if position.stop_loss > (position.last_sl_trigger or 0.0) + threshold:
+                    self._cancel_sl_order(symbol, position)
+                    self._place_sl_m_order(symbol, position, position.stop_loss)
+
     def on_exit(self, callback: Callable[[str, ExitResult], None]) -> None:
         self._on_exit_callback = callback
 
@@ -85,7 +145,7 @@ class OrderManager:
             _log.warning("Cannot enter %s — LTP is 0 or unavailable", contract.tradingsymbol)
             return
 
-        transaction_type = "BUY" if side == TradeSide.LONG else "SELL"
+        transaction_type = self._entry_txn(side)
 
         position = Position(
             contract=contract,
@@ -234,9 +294,13 @@ class OrderManager:
             except Exception:
                 pass
 
+        # Profit ladder (premium points) takes precedence over continuous
+        # trailing when enabled; mirrors backtest.py ladder logic.
+        if self._ladder_enabled() and position.initial_sl > 0:
+            self._update_profit_ladder(symbol, position, ltp)
         # Continuous trailing (premium points). Once profit reaches trail_start,
         # lock = highest_favorable_profit - gap, floored at initial lock.
-        if CONFIG.trade_mgmt.enable_trailing_after_breakeven and position.initial_sl > 0:
+        elif CONFIG.trade_mgmt.enable_trailing_after_breakeven and position.initial_sl > 0:
             start = getattr(CONFIG.trade_mgmt, "trail_start_premium_points", CONFIG.trade_mgmt.trail_trigger_premium_points)
             initial_lock = getattr(CONFIG.trade_mgmt, "trail_initial_lock_premium_points", CONFIG.trade_mgmt.trail_lock_premium_points)
             gap = getattr(CONFIG.trade_mgmt, "trail_gap_premium_points", 2.0)
@@ -271,8 +335,11 @@ class OrderManager:
                             self._cancel_sl_order(symbol, position)
                             self._place_sl_m_order(symbol, position, new_sl_trigger)
 
-        # SL breached: LONG -> premium falls to/below SL; SHORT -> premium rises to/above SL
-        if position.side == TradeSide.LONG:
+        # SL breached: bought option (both sides in ladder mode) loses when
+        # premium falls to/below SL; legacy SHORT -> premium rises to/above SL
+        if self._ladder_enabled():
+            sl_hit = ltp <= position.stop_loss
+        elif position.side == TradeSide.LONG:
             sl_hit = ltp <= position.stop_loss
         else:
             sl_hit = ltp >= position.stop_loss
@@ -282,7 +349,7 @@ class OrderManager:
 
         # Fixed target exit only when explicitly enabled; otherwise continuous
         # trailing manages profit-taking via SL.
-        if CONFIG.trade_mgmt.use_fixed_target_exit and position.target > 0:
+        if CONFIG.trade_mgmt.use_fixed_target_exit and not self._ladder_enabled() and position.target > 0:
             if position.side == TradeSide.LONG:
                 target_hit = ltp >= position.target
             else:
@@ -459,7 +526,8 @@ class OrderManager:
 
     def _place_sl_order(self, symbol: str, position: Position) -> None:
         sl_offset = CONFIG.trade_mgmt.sl_limit_offset_points
-        if position.side == TradeSide.LONG:
+        long_like = self._ladder_enabled() or position.side == TradeSide.LONG
+        if long_like:
             sl_trigger = position.stop_loss
             sl_limit = sl_trigger + sl_offset
         else:
@@ -469,7 +537,7 @@ class OrderManager:
         order_type = CONFIG.trade_mgmt.sl_order_type
 
         try:
-            exit_txn = "SELL" if position.side == TradeSide.LONG else "BUY"
+            exit_txn = self._exit_txn(position)
             if order_type == "SL-M":
                 _log.info(
                     "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL-M trigger_price=%.2f product=%s exchange=%s caller=_place_sl_order",
@@ -518,7 +586,7 @@ class OrderManager:
 
         sl_offset = CONFIG.trade_mgmt.sl_limit_offset_points
         new_trigger = round(position.stop_loss, 2)
-        new_limit = round(new_trigger + sl_offset, 2) if position.side == TradeSide.LONG else round(new_trigger - sl_offset, 2)
+        new_limit = round(new_trigger + sl_offset, 2) if (self._ladder_enabled() or position.side == TradeSide.LONG) else round(new_trigger - sl_offset, 2)
 
         try:
             order_type = CONFIG.trade_mgmt.sl_order_type
@@ -527,7 +595,7 @@ class OrderManager:
                 order_id=position.sl_order_id,
                 tradingsymbol=symbol,
                 exchange=CONFIG.instrument.option_exchange,
-                transaction_type="SELL" if position.side == TradeSide.LONG else "BUY",
+                transaction_type=self._exit_txn(position),
                 quantity=position.quantity,
                 product=CONFIG.capital.product_type,
                 order_type=order_type,
@@ -551,7 +619,7 @@ class OrderManager:
             _log.exception("Failed to modify SL order for %s", symbol)
 
     def _place_sl_m_order(self, symbol: str, position: Position, trigger_price: float) -> None:
-        transaction_type = "SELL" if position.side == TradeSide.LONG else "BUY"
+        transaction_type = self._exit_txn(position)
         try:
             _log.info(
                 "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL-M trigger_price=%.2f product=%s exchange=%s caller=_place_sl_m_order",
@@ -645,10 +713,11 @@ class OrderManager:
                         _log.info("Exit already pending for %s order_id=%s", symbol, position.exit_order_id)
                         return
 
-            transaction_type = "SELL" if position.side == TradeSide.LONG else "BUY"
+            transaction_type = self._exit_txn(position)
             buffer_pct = CONFIG.trade_mgmt.exit_limit_buffer_pct
+            long_like = self._ladder_enabled() or position.side == TradeSide.LONG
             limit_price = round(
-                exit_price * (1 - buffer_pct) if position.side == TradeSide.LONG else exit_price * (1 + buffer_pct),
+                exit_price * (1 - buffer_pct) if long_like else exit_price * (1 + buffer_pct),
                 2,
             )
             _log.info(
@@ -905,7 +974,7 @@ class OrderManager:
     # ------------------------------------------------------------
 
     def _compute_pnl(self, position: Position, exit_price: float) -> float:
-        if position.side == TradeSide.LONG:
+        if self._ladder_enabled() or position.side == TradeSide.LONG:
             return (exit_price - position.entry_price) * position.quantity
         return (position.entry_price - exit_price) * position.quantity
 
@@ -1442,7 +1511,7 @@ class OrderManager:
             _log.warning("Cannot send MARKET fallback for %s: cannot send exit", symbol)
             return
 
-        transaction_type = "SELL" if position.side == TradeSide.LONG else "BUY"
+        transaction_type = self._exit_txn(position)
         order_kwargs = dict(
             tradingsymbol=symbol,
             exchange=CONFIG.instrument.option_exchange,
@@ -1599,6 +1668,9 @@ class OrderManager:
                     "entry_avg_price": pos.entry_avg_price,
                     "entry_filled_quantity": pos.entry_filled_quantity,
                     "sl_placed_at": pos.sl_placed_at,
+                    "trailing_sl_active": pos.trailing_sl_active,
+                    "ladder_next_target": pos.ladder_next_target,
+                    "ladder_step_count": pos.ladder_step_count,
                 })
             return {
                 "positions": positions,
@@ -1644,6 +1716,9 @@ class OrderManager:
                     entry_avg_price=p.get("entry_avg_price", 0.0),
                     entry_filled_quantity=p.get("entry_filled_quantity", 0),
                     sl_placed_at=p.get("sl_placed_at"),
+                    trailing_sl_active=p.get("trailing_sl_active", False),
+                    ladder_next_target=p.get("ladder_next_target", 0.0),
+                    ladder_step_count=p.get("ladder_step_count", 0),
                 )
                 self._positions[p["symbol"]] = position
             self._sl_order_ids.update(data.get("sl_order_ids", {}))

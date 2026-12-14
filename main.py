@@ -454,6 +454,11 @@ class TradingBot:
         # OPTION PREMIUM points on the bought option. Loss = premium falls by SL distance.
         sl_distance = abs(signal.entry_price - signal.stop_loss)
         target_distance = abs(signal.target - signal.entry_price)
+        if CONFIG.trade_mgmt.enable_profit_ladder:
+            # Ladder (matches backtest.py): initial SL = entry -5 premium pts,
+            # first ladder target = entry +10 premium pts.
+            sl_distance = CONFIG.trade_mgmt.ladder_sl_below_target_premium_points
+            target_distance = CONFIG.trade_mgmt.ladder_first_target_premium_points
         premium_sl = max(premium - sl_distance, 0.05)
         premium_target = max(premium + target_distance, 0.05)
 

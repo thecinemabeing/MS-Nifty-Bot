@@ -221,8 +221,12 @@ def run_backtest(csv_path: Path, starting_equity: float, delta_approx: float, lo
                 
                 # Initialize ladder state if not present
                 if "ladder_next_target" not in open_trade:
-                    open_trade["ladder_next_target"] = open_trade["entry"] + ladder_first_target if open_trade["side"] == TradeSide.LONG else open_trade["entry"] - ladder_first_target
-                    open_trade["ladder_sl"] = open_trade["entry"] - ladder_first_target if open_trade["side"] == TradeSide.LONG else open_trade["entry"] + ladder_first_target
+                    if open_trade["side"] == TradeSide.LONG:
+                        open_trade["ladder_next_target"] = open_trade["entry"] + ladder_first_target
+                        open_trade["ladder_sl"] = open_trade["entry"] - ladder_sl_below
+                    else:
+                        open_trade["ladder_next_target"] = open_trade["entry"] - ladder_first_target
+                        open_trade["ladder_sl"] = open_trade["entry"] + ladder_sl_below
                     open_trade["ladder_step_count"] = 1
                 
                 # Check for target hits and update ladder (keep climbing)
@@ -231,8 +235,8 @@ def run_backtest(csv_path: Path, starting_equity: float, delta_approx: float, lo
                     while px >= open_trade["ladder_next_target"]:
                         open_trade["ladder_step_count"] += 1
                         open_trade["ladder_next_target"] = open_trade["entry"] + ladder_first_target + (open_trade["ladder_step_count"] - 1) * ladder_step
-                        # New SL = previous target - ladder_sl_below = current target - ladder_step - ladder_sl_below
-                        open_trade["ladder_sl"] = open_trade["ladder_next_target"] - ladder_step - ladder_sl_below
+                        # New SL = current target - sl_below
+                        open_trade["ladder_sl"] = open_trade["ladder_next_target"] - ladder_sl_below
                         _log.debug(f"LADDER_STEP_UP | step={open_trade['ladder_step_count']} | next_target={open_trade['ladder_next_target']:.2f} | new_sl={open_trade['ladder_sl']:.2f}")
                     
                     hit_sl = px <= open_trade["ladder_sl"]
@@ -243,8 +247,8 @@ def run_backtest(csv_path: Path, starting_equity: float, delta_approx: float, lo
                     while px <= open_trade["ladder_next_target"]:
                         open_trade["ladder_step_count"] += 1
                         open_trade["ladder_next_target"] = open_trade["entry"] - ladder_first_target - (open_trade["ladder_step_count"] - 1) * ladder_step
-                        # New SL = previous target + ladder_sl_below = current target + ladder_step + ladder_sl_below
-                        open_trade["ladder_sl"] = open_trade["ladder_next_target"] + ladder_step + ladder_sl_below
+                        # New SL = current target + sl_below
+                        open_trade["ladder_sl"] = open_trade["ladder_next_target"] + ladder_sl_below
                         _log.debug(f"LADDER_STEP_DOWN | step={open_trade['ladder_step_count']} | next_target={open_trade['ladder_next_target']:.2f} | new_sl={open_trade['ladder_sl']:.2f}")
                     
                     hit_sl = px >= open_trade["ladder_sl"]
@@ -253,32 +257,41 @@ def run_backtest(csv_path: Path, starting_equity: float, delta_approx: float, lo
                 
                 hit_target = False  # Ladder never exits on target, only on SL or force
             else:
-                # Original logic
-                hit_target = (
-                    px >= open_trade["target"] if open_trade["side"] == TradeSide.LONG else px <= open_trade["target"]
+                # No-ladder logic — mirrors live order_manager.py exactly:
+                # fixed initial SL (signal.stop_loss, entry -/+10 premium pts),
+                # continuous trailing once profit >= trail_start
+                # (lock = max(initial_lock, peak - gap)), and NO fixed target
+                # exit unless use_fixed_target_exit is enabled in config.
+                profit = (
+                    px - open_trade["entry"]
+                    if open_trade["side"] == TradeSide.LONG
+                    else open_trade["entry"] - px
                 )
+                peak = max(open_trade.get("peak_profit", 0.0), profit)
+                open_trade["peak_profit"] = peak
+
+                tm = CONFIG.trade_mgmt
+                if (
+                    getattr(tm, "enable_trailing_after_breakeven", False)
+                    and open_trade["initial_sl"] > 0
+                    and profit >= tm.trail_start_premium_points
+                    and peak >= tm.trail_start_premium_points
+                ):
+                    lock_profit = max(tm.trail_initial_lock_premium_points, peak - tm.trail_gap_premium_points)
+                    if open_trade["side"] == TradeSide.LONG:
+                        open_trade["sl"] = max(open_trade["sl"], open_trade["entry"] + lock_profit)
+                    else:
+                        open_trade["sl"] = min(open_trade["sl"], open_trade["entry"] - lock_profit)
+
                 hit_sl = (
                     px <= open_trade["sl"] if open_trade["side"] == TradeSide.LONG else px >= open_trade["sl"]
                 )
-                
-                # Trailing SL update (matches generate_report.py / live order_manager)
-                if not hit_target and not hit_sl and not force_exit:
-                    profit = (
-                        px - open_trade["entry"]
-                        if open_trade["side"] == TradeSide.LONG
-                        else open_trade["entry"] - px
+                if getattr(tm, "use_fixed_target_exit", False):
+                    hit_target = (
+                        px >= open_trade["target"] if open_trade["side"] == TradeSide.LONG else px <= open_trade["target"]
                     )
-                    if profit >= TRAIL_TRIGGER_POINTS and open_trade["initial_sl"] > 0:
-                        if open_trade["side"] == TradeSide.LONG:
-                            if profit >= TRAIL_TRIGGER_POINTS + 1.0:
-                                open_trade["sl"] = max(open_trade["sl"], open_trade["entry"] + 2.0)
-                            else:
-                                open_trade["sl"] = max(open_trade["sl"], open_trade["entry"])
-                        else:
-                            if profit >= TRAIL_TRIGGER_POINTS + 1.0:
-                                open_trade["sl"] = min(open_trade["sl"], open_trade["entry"] - 2.0)
-                            else:
-                                open_trade["sl"] = min(open_trade["sl"], open_trade["entry"])
+                else:
+                    hit_target = False
 
             if hit_target or hit_sl or force_exit:
                 exit_price = open_trade["target"] if hit_target else (open_trade["sl"] if hit_sl else px)

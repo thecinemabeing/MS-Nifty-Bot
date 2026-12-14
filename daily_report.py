@@ -101,6 +101,8 @@ def build_daily_report(max_trades: int = 5000) -> dict[str, dict]:
 
     by_date: dict[str, list[dict]] = defaultdict(list)
     for t in trades:
+        if str(t.get("event") or "EXIT").upper() != "EXIT":
+            continue
         exit_time = t.get("exit_time") or t.get("ts") or ""
         date_str = exit_time[:10] if len(exit_time) >= 10 else "unknown"
         by_date[date_str].append(t)
