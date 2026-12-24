@@ -29,11 +29,11 @@ _log = get_logger("order_manager")
 def _custom_ladder_locked_profit(profit: float) -> Optional[float]:
     # V2.1 custom trailing ladder:
     #   Initial SL = entry - 5.0 (fixed for every trade)
-    #   Below profit +5: no ladder move, SL stays at entry - 5.0
-    #   profit >= +5  -> lock SL at entry + 1
+    #   Below profit +3: no ladder move, SL stays at entry - 5.0
+    #   profit >= +3  -> lock SL at entry + 1
     #   profit >= +10 -> lock SL at entry + 8  (+10 target - 2)
     #   profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
-    if profit < 5.0:
+    if profit < 3.0:
         return None
     if profit < 10.0:
         return 1.0

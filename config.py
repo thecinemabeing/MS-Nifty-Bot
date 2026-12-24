@@ -246,7 +246,7 @@ class TradeManagementConfig:
 
     enable_custom_trailing_ladder: bool = True
     custom_ladder_rungs: tuple = (
-        (5.0, 1.0, False),    # profit >= +5  -> lock SL at entry + 1
+        (3.0, 1.0, False),    # profit >= +3  -> lock SL at entry + 1
         (10.0, 8.0, False),   # profit >= +10 -> lock SL at entry + 8
         (15.0, 13.0, False),  # profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
     )
