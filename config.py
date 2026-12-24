@@ -125,7 +125,9 @@ class SessionConfig:
     entry_cutoff_time: time = time(15, 14)
     last_entry_time: time = time(15, 14)
     force_square_off_time: time = time(15, 30)
+    force_square_off_time_expiry: time = time(15, 15)  # expiry day (Thursday) square-off at 15:15
     market_close: time = time(15, 30)
+    market_close_expiry: time = time(15, 15)  # expiry day market close at 15:15
 
     enable_time_based_entry_gate: bool = True
 

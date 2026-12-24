@@ -73,7 +73,8 @@ def now_ist_time() -> dtime:
 
 def is_market_open(t: Optional[dtime] = None) -> bool:
     t = t or now_ist_time()
-    return CONFIG.session.market_open <= t <= CONFIG.session.market_close
+    close = CONFIG.session.market_close_expiry if is_expiry_day() else CONFIG.session.market_close
+    return CONFIG.session.market_open <= t <= close
 
 
 def is_warm_up_done(t: Optional[dtime] = None) -> bool:
@@ -88,7 +89,13 @@ def is_within_entry_window(t: Optional[dtime] = None) -> bool:
 
 def is_force_square_off_time(t: Optional[dtime] = None) -> bool:
     t = t or now_ist_time()
-    return t >= CONFIG.session.force_square_off_time
+    sq_off = CONFIG.session.force_square_off_time_expiry if is_expiry_day() else CONFIG.session.force_square_off_time
+    return t >= sq_off
+
+
+def is_expiry_day() -> bool:
+    """NIFTY weekly options expire on Thursday."""
+    return datetime.now().weekday() == 3
 
 
 # ------------------------------------------------------------------

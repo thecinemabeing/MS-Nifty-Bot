@@ -44,7 +44,7 @@ from strategy import StrategyEngine
 from telegram_control import start_control_loop, read_control, set_suggestion_bot, panic_requested, clear_panic
 from telegram_suggestions import TradeSuggestionBot
 from utils import (TradeSide, is_force_square_off_time, is_market_open,
-                    now_ist_time,
+                    now_ist_time, is_expiry_day,
                     )
 
 _log = get_logger("main")
@@ -310,8 +310,9 @@ class TradingBot:
 
         today_str = datetime.now().date().isoformat()
         now = datetime.now()
-        # Check for market close (3:30 PM IST) to send daily report
-        market_close_triggered = (now.hour == 15 and now.minute >= 30) or (now.hour > 15)
+        # Check for market close to send daily report (15:15 on expiry/Thursday, 15:30 otherwise)
+        close_hour, close_min = (15, 15) if is_expiry_day() else (15, 30)
+        market_close_triggered = (now.hour == close_hour and now.minute >= close_min) or (now.hour > close_hour)
         
         if market_close_triggered and self._last_daily_report_date != today_str:
             try:
