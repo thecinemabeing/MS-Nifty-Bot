@@ -31,17 +31,17 @@ def _custom_ladder_locked_profit(profit: float) -> Optional[float]:
     #   Initial SL = entry - 5.0 (fixed for every trade)
     #   Below profit +3: no ladder move, SL stays at entry - 5.0
     #   profit >= +3  -> lock SL at entry + 1
+    #   profit >= +8  -> lock SL at entry + 5
     #   profit >= +10 -> lock SL at entry + 8  (+10 target - 2)
     #   profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
     if profit < 3.0:
         return None
-    if profit < 10.0:
+    if profit < 8.0:
         return 1.0
+    if profit < 10.0:
+        return 5.0
     # From +10 onward: every +5 target, SL = target - 2
     rung = int(profit // 5) * 5
-    return float(rung - 2)
-
-
     return float(rung - 2)
 
 
