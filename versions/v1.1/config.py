@@ -247,8 +247,8 @@ class TradeManagementConfig:
     # ---- Profit Ladder ----
     enable_profit_ladder: bool = True
     ladder_target_step_premium_points: float = 5.0    # +5 each trailing step
-    ladder_sl_below_target_premium_points: float = 5.0  # SL = target - 5 (lock 5 pts profit)
-    ladder_first_target_premium_points: float = 5.0   # first trail at +5 profit (SL -> breakeven)
+    ladder_sl_below_target_premium_points: float = 4.0  # SL = target - 4 (lock 4 pts below target; first lock at entry + 1 when profit hits +5)
+    ladder_first_target_premium_points: float = 5.0   # first trail at +5 profit
 
     enable_custom_trailing_ladder: bool = False
     custom_ladder_rungs: tuple = ()
