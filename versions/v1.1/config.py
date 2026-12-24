@@ -231,23 +231,24 @@ class TradeManagementConfig:
     use_sl_m_after_trail: bool = True           # use SL-M instead of SL-Limit after trail starts
     sl_m_slippage_points: float = 0.5           # expected slippage on SL-M fills
 
-    # V2.3: fixed SL = entry - 2.0; rung ladder disabled. SL stays at entry - 2.0 for the whole trade.
+    # V1.1: fixed initial SL = entry - 2.0; profit ladder trails SL every +5 points.
+    # SL locks at peak profit - 5 (breakeven at +5, +5 at +10, +10 at +15, etc.)
     # No fixed target exit — trade only exits on SL touch or 15:30 square-off.
     use_rung_ladder: bool = False
-    rung_step_premium_points: float = 5.0        # rung spacing (unused when ladder off)
-    rung_sl_lock_premium_points: float = 3.0     # unused when ladder off
-    rung_initial_sl_premium_points: float = 5.0  # unused when ladder off
+    rung_step_premium_points: float = 5.0        # unused when rung ladder off
+    rung_sl_lock_premium_points: float = 3.0     # unused when rung ladder off
+    rung_initial_sl_premium_points: float = 5.0  # unused when rung ladder off
 
     use_fixed_sl_target: bool = True
     use_fixed_target_exit: bool = False
-    fixed_sl_premium_points: float = 2.0         # SL = entry - 2.0 premium points (fixed, never moves)
+    fixed_sl_premium_points: float = 2.0         # SL = entry - 2.0 premium points (initial, fixed)
     fixed_target_premium_points: float = 3.0     # unused (target exit disabled)
 
-    # ---- Profit Ladder (disabled in v2.3) ----
-    enable_profit_ladder: bool = False
-    ladder_target_step_premium_points: float = 3.0    # unused (ladder off)
-    ladder_sl_below_target_premium_points: float = 1.5  # unused (ladder off)
-    ladder_first_target_premium_points: float = 3.0    # unused (ladder off)
+    # ---- Profit Ladder ----
+    enable_profit_ladder: bool = True
+    ladder_target_step_premium_points: float = 5.0    # +5 each trailing step
+    ladder_sl_below_target_premium_points: float = 5.0  # SL = target - 5 (lock 5 pts profit)
+    ladder_first_target_premium_points: float = 5.0   # first trail at +5 profit (SL -> breakeven)
 
     enable_custom_trailing_ladder: bool = False
     custom_ladder_rungs: tuple = ()
