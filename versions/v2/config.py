@@ -231,16 +231,16 @@ class TradeManagementConfig:
     use_sl_m_after_trail: bool = True           # use SL-M instead of SL-Limit after trail starts
     sl_m_slippage_points: float = 0.5           # expected slippage on SL-M fills
 
-    # V2: fixed initial SL = entry - 5.0; winners managed by profit ladder (no fixed target exit).
-    # Every trade starts with SL = entry - 5.0 (fixed). Profit ladder trails SL up.
+    # V1: fixed initial SL = entry - 10.0; winners managed by continuous trailing (no fixed target exit).
+    # Every trade starts with SL = entry - 10.0 (fixed). Profit ladder trails SL up.
     use_fixed_sl_target: bool = True
     use_fixed_target_exit: bool = False
-    fixed_sl_premium_points: float = 5.0        # SL = entry - 5.0 premium points (fixed for every trade)
-    fixed_target_premium_points: float = 3.0    # unused (target exit disabled)
+    fixed_sl_premium_points: float = 10.0        # SL = entry - 10 premium points (fixed for every trade)
+    fixed_target_premium_points: float = 10.0    # reference distance; target exit off
 
     # ---- Profit Ladder ----
     enable_profit_ladder: bool = True
-    ladder_target_step_premium_points: float = 5.0    # +5 each step
+    ladder_target_step_premium_points: float = 10.0   # +10 each step
     ladder_sl_below_target_premium_points: float = 5.0  # SL = target - 5 (5 pts trail)
     ladder_first_target_premium_points: float = 10.0    # first target at +10
 
