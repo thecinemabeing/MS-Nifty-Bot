@@ -19,10 +19,30 @@ from typing import Callable, Optional
 from config import CONFIG, TradingMode
 from angelone_api import AngelOneAPI
 from logger import get_logger, log_decision, log_structured
+from trade_execution_logger import log_order_requested, order_cancelled
 from trade_journal import record_trade
 from utils import OptionContract, Position, PositionState, TradeSide, TRAIL_TRIGGER_POINTS
 
 _log = get_logger("order_manager")
+
+
+def _custom_ladder_locked_profit(profit: float) -> Optional[float]:
+    # V2.1 custom trailing ladder:
+    #   Initial SL = entry - 5.0 (fixed for every trade)
+    #   Below profit +5: no ladder move, SL stays at entry - 5.0
+    #   profit >= +5  -> lock SL at entry + 1
+    #   profit >= +10 -> lock SL at entry + 8  (+10 target - 2)
+    #   profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
+    if profit < 5.0:
+        return None
+    if profit < 10.0:
+        return 1.0
+    # From +10 onward: every +5 target, SL = target - 2
+    rung = int(profit // 5) * 5
+    return float(rung - 2)
+
+
+    return float(rung - 2)
 
 
 @dataclass
@@ -41,17 +61,47 @@ class OrderManager:
         self.kite = kite
         self._get_ltp = get_ltp
         self._on_exit_callback: Optional[Callable[[str, ExitResult], None]] = None
+        self._on_entry_retry: Optional[Callable[[str, TradeSide], None]] = None
         self._positions: dict[str, Position] = {}
         self._sl_order_ids: dict[str, str] = {}
         self._entry_order_ids: dict[str, str] = {}
         self._exit_order_ids: dict[str, str] = {}
+        self._tick_peaks: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def _is_paper_mode(self) -> bool:
         return CONFIG.mode == TradingMode.PAPER
 
     def _ladder_enabled(self) -> bool:
-        return bool(getattr(CONFIG.trade_mgmt, "enable_profit_ladder", False))
+        return bool(
+            getattr(CONFIG.trade_mgmt, "enable_custom_trailing_ladder", False)
+            or getattr(CONFIG.trade_mgmt, "enable_profit_ladder", False)
+        )
+
+    def note_tick_peak(self, symbol: str, ltp: float) -> None:
+        """Record the highest tick LTP for an open position since the last
+        monitor cycle, so a premium spike (rung jump) that rises and falls
+        between 1s monitor polls is still seen by the ladder update."""
+        try:
+            price = float(ltp)
+        except (TypeError, ValueError):
+            return
+        if price <= 0:
+            return
+        with self._lock:
+            if symbol in self._positions and price > self._tick_peaks.get(symbol, 0.0):
+                self._tick_peaks[symbol] = price
+
+    def note_tick_by_token(self, token, ltp: float) -> None:
+        symbol = None
+        with self._lock:
+            for sym, pos in self._positions.items():
+                ctok = getattr(pos.contract, "instrument_token", None)
+                if ctok is not None and str(ctok) == str(token):
+                    symbol = sym
+                    break
+        if symbol:
+            self.note_tick_peak(symbol, ltp)
 
     def _entry_txn(self, side: TradeSide) -> str:
         if self._ladder_enabled():
@@ -59,9 +109,8 @@ class OrderManager:
         return "BUY" if side == TradeSide.LONG else "SELL"
 
     def _exit_txn(self, position: Position) -> str:
-        if self._ladder_enabled():
-            return "SELL"
-        return "SELL" if position.side == TradeSide.LONG else "BUY"
+        # Bought options (CE or PE) always exit with SELL — never buy more
+        return "SELL"
 
     def _update_profit_ladder(self, symbol: str, position: Position, ltp: float) -> None:
         """Profit ladder in premium points (bought option, both sides uniform).
@@ -108,10 +157,33 @@ class OrderManager:
                 threshold = CONFIG.trade_mgmt.sl_m_slippage_points
                 if position.stop_loss > (position.last_sl_trigger or 0.0) + threshold:
                     self._cancel_sl_order(symbol, position)
-                    self._place_sl_m_order(symbol, position, position.stop_loss)
+                    self._place_sl_limit_order(symbol, position, position.stop_loss)
+
+    def _update_custom_trailing_ladder(self, symbol: str, position: Position, ltp: float) -> None:
+        profit = ltp - position.entry_price
+        locked = _custom_ladder_locked_profit(profit)
+        if locked is None:
+            return
+        new_sl = position.entry_price + locked
+        if new_sl <= position.stop_loss:
+            return
+        position.stop_loss = new_sl
+        position.trailing_sl_active = True
+        _log.info(
+            "CUSTOM_LADDER_STEP_UP | symbol=%s | profit=%.2f | locked=%.2f | new_sl=%.2f | ltp=%.2f",
+            symbol, profit, locked, new_sl, ltp,
+        )
+        if position.sl_order_id:
+            threshold = CONFIG.trade_mgmt.sl_m_slippage_points
+            if new_sl > (position.last_sl_trigger or 0.0) + threshold:
+                self._cancel_sl_order(symbol, position)
+                self._place_sl_limit_order(symbol, position, position.stop_loss)
 
     def on_exit(self, callback: Callable[[str, ExitResult], None]) -> None:
         self._on_exit_callback = callback
+
+    def on_entry_retry(self, callback: Callable[[str, TradeSide], None]) -> None:
+        self._on_entry_retry = callback
 
     def open_position_count(self) -> int:
         with self._lock:
@@ -178,6 +250,19 @@ class OrderManager:
             position.entry_requested_at = datetime.now().isoformat()
             position.state = PositionState.ENTRY_PENDING
             _log.info("ENTRY_ORDER_SUBMITTED | symbol=%s order_id=%s", contract.tradingsymbol, order_id)
+            log_order_requested(
+                symbol=contract.tradingsymbol,
+                side=side.value,
+                quantity=quantity,
+                entry_price=entry_price,
+                order_id=order_id,
+                order_type=CONFIG.order.entry_order_type,
+                reason="ENTRY_REQUESTED",
+                strike=contract.strike,
+                option_type=contract.option_type,
+                expiry=contract.expiry,
+                lot_size=contract.lot_size,
+            )
         except Exception:
             _log.exception("Failed to place entry order for %s", contract.tradingsymbol)
             return
@@ -296,8 +381,14 @@ class OrderManager:
 
         # Profit ladder (premium points) takes precedence over continuous
         # trailing when enabled; mirrors backtest.py ladder logic.
-        if self._ladder_enabled() and position.initial_sl > 0:
-            self._update_profit_ladder(symbol, position, ltp)
+        # Rung-jump capture: also feed the highest tick seen since the last
+        # cycle so a spike rising/falling between monitor polls still steps
+        # the ladder (multi-rung jumps are climbed by the while loop).
+        _tick_peak = self._tick_peaks.pop(symbol, None)
+        if getattr(CONFIG.trade_mgmt, "enable_custom_trailing_ladder", False) and position.initial_sl > 0:
+            self._update_custom_trailing_ladder(symbol, position, max(ltp, _tick_peak) if _tick_peak else ltp)
+        elif self._ladder_enabled() and position.initial_sl > 0:
+            self._update_profit_ladder(symbol, position, max(ltp, _tick_peak) if _tick_peak else ltp)
         # Continuous trailing (premium points). Once profit reaches trail_start,
         # lock = highest_favorable_profit - gap, floored at initial lock.
         elif CONFIG.trade_mgmt.enable_trailing_after_breakeven and position.initial_sl > 0:
@@ -333,7 +424,7 @@ class OrderManager:
                             trigger_improved = new_sl_trigger < (position.last_sl_trigger or 0.0) - threshold
                         if trigger_improved:
                             self._cancel_sl_order(symbol, position)
-                            self._place_sl_m_order(symbol, position, new_sl_trigger)
+                            self._place_sl_limit_order(symbol, position, new_sl_trigger)
 
         # SL breached: bought option (both sides in ladder mode) loses when
         # premium falls to/below SL; legacy SHORT -> premium rises to/above SL
@@ -405,11 +496,25 @@ class OrderManager:
             try:
                 requested = datetime.fromisoformat(position.entry_requested_at)
                 elapsed = (datetime.now() - requested).total_seconds()
+
+                # LIMIT -> MARKET fallback DISABLED (use LIMIT only, retry on next scan with fresh price)
+
+                # Full timeout — cancel unfilled LIMIT, do not place MARKET, allow scan loop to retry
                 if elapsed > CONFIG.order.entry_fill_timeout_sec:
-                    _log.warning("Entry order %s for %s timed out after %.1fs", entry_order_id, symbol, elapsed)
+                    _log.warning("Entry order %s for %s timed out after %.1fs (LIMIT only, no MARKET fallback) — cancelling and releasing for retry",
+                                 entry_order_id, symbol, elapsed)
                     try:
                         self.kite.cancel_order(CONFIG.angelone.variety_regular, entry_order_id)
-                        _log.info("Entry order cancelled for timeout: %s", entry_order_id)
+                        _log.info("Entry order cancelled for timeout (retry): %s", entry_order_id)
+                        order_cancelled(
+                            symbol=symbol,
+                            side=position.side.value,
+                            quantity=position.quantity,
+                            order_id=entry_order_id,
+                            reason="ENTRY_TIMEOUT_CANCELLED",
+                            entry_price=position.entry_price,
+                            entry_order_type=CONFIG.order.entry_order_type,
+                        )
                     except Exception:
                         _log.exception("Failed to cancel timed-out entry order for %s", symbol)
 
@@ -417,14 +522,26 @@ class OrderManager:
                     broker_qty = self._get_broker_position_quantity(symbol)
                     with self._lock:
                         if broker_qty == 0 and not position.was_ever_filled:
-                            position.state = PositionState.ENTRY_CANCELLED_TIMEOUT
+                            position.state = PositionState.CLOSED
                             position.entry_order_id = None
                             position.entry_filled_quantity = 0
                             position.entry_avg_price = 0.0
+                            if symbol in self._entry_order_ids:
+                                self._entry_order_ids.pop(symbol, None)
+                            # Release the cancelled, unfilled position so new entries can be placed
+                            if symbol in self._positions:
+                                del self._positions[symbol]
+                            # Notify main bot to retry entry on next scan iteration
+                            if self._on_entry_retry is not None:
+                                try:
+                                    self._on_entry_retry(symbol, position.side)
+                                except Exception:
+                                    _log.exception("on_entry_retry callback failed for %s", symbol)
                             _log.info("ENTRY_CANCELLED_TIMEOUT | symbol=%s | no position opened", symbol)
                         elif broker_qty > 0 or position.was_ever_filled:
                             position.state = PositionState.OPEN
                             position.was_ever_filled = True
+                            position.entry_order_id = None
                             _log.info("Entry timeout but position exists for %s — keeping OPEN", symbol)
                         else:
                             position.state = PositionState.ENTRY_FAILED
@@ -529,44 +646,33 @@ class OrderManager:
         long_like = self._ladder_enabled() or position.side == TradeSide.LONG
         if long_like:
             sl_trigger = position.stop_loss
-            sl_limit = sl_trigger + sl_offset
+            # LONG exit = SELL stop-limit: limit must be AT/BELOW trigger so it
+            # fills in a falling market (caps slippage at offset past trigger).
+            sl_limit = sl_trigger - sl_offset
         else:
             sl_trigger = position.stop_loss
-            sl_limit = sl_trigger - sl_offset
+            # SHORT exit = BUY stop-limit: limit must be AT/ABOVE trigger so it
+            # fills in a rising market.
+            sl_limit = sl_trigger + sl_offset
 
-        order_type = CONFIG.trade_mgmt.sl_order_type
+        order_type = "SL"
 
         try:
             exit_txn = self._exit_txn(position)
-            if order_type == "SL-M":
-                _log.info(
-                    "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL-M trigger_price=%.2f product=%s exchange=%s caller=_place_sl_order",
-                    symbol, exit_txn, position.quantity, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
-                )
-                sl_order_id = self.kite.place_order(
-                    tradingsymbol=symbol,
-                    exchange=CONFIG.instrument.option_exchange,
-                    transaction_type=exit_txn,
-                    quantity=position.quantity,
-                    product=CONFIG.capital.product_type,
-                    order_type="SL-M",
-                    trigger_price=round(sl_trigger, 2),
-                )
-            else:
-                _log.info(
-                    "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL price=%.2f trigger_price=%.2f product=%s exchange=%s caller=_place_sl_order",
-                    symbol, exit_txn, position.quantity, sl_limit, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
-                )
-                sl_order_id = self.kite.place_order(
-                    tradingsymbol=symbol,
-                    exchange=CONFIG.instrument.option_exchange,
-                    transaction_type=exit_txn,
-                    quantity=position.quantity,
-                    product=CONFIG.capital.product_type,
-                    order_type="SL",
-                    price=round(sl_limit, 2),
-                    trigger_price=round(sl_trigger, 2),
-                )
+            _log.info(
+                "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL price=%.2f trigger_price=%.2f product=%s exchange=%s caller=_place_sl_order",
+                symbol, exit_txn, position.quantity, sl_limit, sl_trigger, CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
+            )
+            sl_order_id = self.kite.place_order(
+                tradingsymbol=symbol,
+                exchange=CONFIG.instrument.option_exchange,
+                transaction_type=exit_txn,
+                quantity=position.quantity,
+                product=CONFIG.capital.product_type,
+                order_type="SL",
+                price=round(sl_limit, 2),
+                trigger_price=round(sl_trigger, 2),
+            )
             with self._lock:
                 position.sl_order_id = sl_order_id
                 position.last_sl_trigger = round(sl_trigger, 2)
@@ -586,10 +692,13 @@ class OrderManager:
 
         sl_offset = CONFIG.trade_mgmt.sl_limit_offset_points
         new_trigger = round(position.stop_loss, 2)
-        new_limit = round(new_trigger + sl_offset, 2) if (self._ladder_enabled() or position.side == TradeSide.LONG) else round(new_trigger - sl_offset, 2)
+        # Stop-limit: limit on the fill-guaranteeing side of trigger (LONG: at/below
+        # trigger; SHORT: at/above trigger) so the trailing SL executes at ~trigger
+        # instead of never-filling and falling back to a slipping market order.
+        new_limit = round(new_trigger - sl_offset, 2) if (self._ladder_enabled() or position.side == TradeSide.LONG) else round(new_trigger + sl_offset, 2)
 
         try:
-            order_type = CONFIG.trade_mgmt.sl_order_type
+            order_type = "SL"
             modify_kwargs = dict(
                 variety=CONFIG.angelone.variety_regular,
                 order_id=position.sl_order_id,
@@ -618,12 +727,20 @@ class OrderManager:
         except Exception:
             _log.exception("Failed to modify SL order for %s", symbol)
 
-    def _place_sl_m_order(self, symbol: str, position: Position, trigger_price: float) -> None:
+    def _place_sl_limit_order(self, symbol: str, position: Position, trigger_price: float) -> None:
+        # All SL/trailing triggers are SL-Limit (never SL-M): same limit
+        # convention as _place_sl_order (long-like trigger+offset, else -offset).
+        sl_offset = CONFIG.trade_mgmt.sl_limit_offset_points
+        long_like = self._ladder_enabled() or position.side == TradeSide.LONG
+        # Stop-limit: limit on the fill-guaranteeing side of trigger so the exit
+        # executes at ~trigger (caps slippage at offset past trigger), not above
+        # it where it would never fill in the adverse move.
+        sl_limit = trigger_price - sl_offset if long_like else trigger_price + sl_offset
         transaction_type = self._exit_txn(position)
         try:
             _log.info(
-                "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL-M trigger_price=%.2f product=%s exchange=%s caller=_place_sl_m_order",
-                symbol, transaction_type, position.quantity, round(trigger_price, 2), CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
+                "ORDER_REQUEST | symbol=%s transaction_type=%s quantity=%d order_type=SL price=%.2f trigger_price=%.2f product=%s exchange=%s caller=_place_sl_limit_order",
+                symbol, transaction_type, position.quantity, round(sl_limit, 2), round(trigger_price, 2), CONFIG.capital.product_type, CONFIG.instrument.option_exchange,
             )
             sl_order_id = self.kite.place_order(
                 tradingsymbol=symbol,
@@ -631,16 +748,17 @@ class OrderManager:
                 transaction_type=transaction_type,
                 quantity=position.quantity,
                 product=CONFIG.capital.product_type,
-                order_type="SL-M",
+                order_type="SL",
+                price=round(sl_limit, 2),
                 trigger_price=round(trigger_price, 2),
             )
             with self._lock:
                 position.sl_order_id = sl_order_id
                 position.last_sl_trigger = round(trigger_price, 2)
                 self._sl_order_ids[symbol] = sl_order_id
-            _log.info("SL_M_ORDER_SUBMITTED | symbol=%s | order_id=%s | trigger=%.2f", symbol, sl_order_id, round(trigger_price, 2))
+            _log.info("SL_LIMIT_ORDER_SUBMITTED | symbol=%s | order_id=%s | trigger=%.2f | limit=%.2f", symbol, sl_order_id, round(trigger_price, 2), round(sl_limit, 2))
         except Exception:
-            _log.exception("Failed to place SL-M order for %s", symbol)
+            _log.exception("Failed to place SL-Limit order for %s", symbol)
 
     def _cancel_sl_order(self, symbol: str, position: Position) -> None:
         sl_order_id = position.sl_order_id
@@ -974,9 +1092,9 @@ class OrderManager:
     # ------------------------------------------------------------
 
     def _compute_pnl(self, position: Position, exit_price: float) -> float:
-        if self._ladder_enabled() or position.side == TradeSide.LONG:
-            return (exit_price - position.entry_price) * position.quantity
-        return (position.entry_price - exit_price) * position.quantity
+        if position.side == TradeSide.SHORT:
+            return (position.entry_price - exit_price) * position.quantity
+        return (exit_price - position.entry_price) * position.quantity
 
     def _get_order_status(self, order_id: str) -> Optional[str]:
         try:
@@ -1192,17 +1310,18 @@ class OrderManager:
         if position.state != PositionState.OPEN:
             return
 
-        MAX_SL_REPAIR_RETRIES = 3
+        MAX_SL_REPAIR_RETRIES = 0  # No retries — immediate market exit on any SL issue
+
+        ltp = self._get_ltp(symbol) if self._get_ltp else None
+
+        # SL-limit order at exchange handles SL trigger. Watchdog only intervenes if SL order is lost.
+        pass
+
 
         sl_order_id = position.sl_order_id
         if not sl_order_id:
-            if position.sl_repair_count >= MAX_SL_REPAIR_RETRIES:
-                _log.warning("SL_WATCHDOG_MAX_RETRIES | symbol=%s | repairs=%d | firing market exit", symbol, position.sl_repair_count)
-                self._cancel_sl_and_market_exit(symbol, position, "SL_MAX_RETRIES_EXHAUSTED")
-                return
-            _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | reason=SL_MISSING", symbol)
-            position.sl_repair_count += 1
-            self._repair_sl_order(symbol, position, "SL_MISSING")
+            _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | reason=SL_MISSING | immediate market exit", symbol)
+            self._cancel_sl_and_market_exit(symbol, position, "SL_MISSING_IMMEDIATE")
             return
 
         try:
@@ -1214,7 +1333,6 @@ class OrderManager:
         if sl_status is None:
             sl_status = "UNKNOWN"
 
-        ltp = self._get_ltp(symbol) if self._get_ltp else None
         _log.info(
             "SL_WATCHDOG_CHECK | symbol=%s | position_qty=%d | sl_order_id=%s | sl_status=%s | sl_trigger=%.2f | current_price=%.2f",
             symbol, position.quantity, sl_order_id, sl_status, position.stop_loss, ltp or 0.0,
@@ -1227,47 +1345,21 @@ class OrderManager:
                 self._finalize_closed_position(symbol, position)
             return
 
-        if sl_status in ("REJECTED",):
-            if position.sl_repair_count >= MAX_SL_REPAIR_RETRIES:
-                _log.warning("SL_WATCHDOG_MAX_RETRIES | symbol=%s | repairs=%d | firing market exit", symbol, position.sl_repair_count)
-                self._cancel_sl_and_market_exit(symbol, position, "SL_MAX_RETRIES_EXHAUSTED")
-                return
-            _log.warning("SL_WATCHDOG_FAILURE | symbol=%s | order_id=%s | status=REJECTED", symbol, sl_order_id)
-            position.sl_repair_count += 1
-            self._attempt_sl_recovery(symbol, position, "SL_REJECTED")
+        # TRIGGER PENDING is NORMAL for an SL-limit order (SL hasn't been hit yet).
+        # Only fire market exit if the SL order is lost/broken (UNKNOWN, REJECTED, CANCELLED, API_ERROR).
+        if sl_status in ("TRIGGER PENDING", "OPEN", "ACCEPTED", "PENDING"):
+            # SL order is alive and pending — validate it, keep position open
+            sl_details = self._get_order_details(sl_order_id)
+            if sl_details:
+                if not self._validate_sl_order(symbol, position, sl_details):
+                    return
+            _log.info("SL_WATCHDOG_OK | symbol=%s | order_id=%s | status=%s | pending (normal)", symbol, sl_order_id, sl_status)
             return
 
-        if sl_status in ("UNKNOWN", "API_ERROR"):
-            if position.sl_repair_count >= MAX_SL_REPAIR_RETRIES:
-                _log.warning("SL_WATCHDOG_MAX_RETRIES | symbol=%s | repairs=%d | firing market exit", symbol, position.sl_repair_count)
-                self._cancel_sl_and_market_exit(symbol, position, "SL_MAX_RETRIES_EXHAUSTED")
-                return
-            _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | order_id=%s | status=%s", symbol, sl_order_id, sl_status)
-            position.sl_repair_count += 1
-            self._attempt_sl_recovery(symbol, position, f"SL_UNKNOWN_{sl_status}")
-            return
-
-        if sl_status in ("CANCELLED",):
-            if position.sl_repair_count >= MAX_SL_REPAIR_RETRIES:
-                _log.warning("SL_WATCHDOG_MAX_RETRIES | symbol=%s | repairs=%d | firing market exit", symbol, position.sl_repair_count)
-                self._cancel_sl_and_market_exit(symbol, position, "SL_MAX_RETRIES_EXHAUSTED")
-                return
-            _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | order_id=%s | status=CANCELLED (unexpected)", symbol, sl_order_id)
-            position.sl_repair_count += 1
-            self._repair_sl_order(symbol, position, "SL_CANCELLED")
-            return
-
-        # Active protective SL: TRIGGER PENDING / OPEN / ACCEPTED / etc.
-        # A pending SL is NORMAL. Verify it is valid, then keep the position open.
-        sl_details = self._get_order_details(sl_order_id)
-        if sl_details:
-            if not self._validate_sl_order(symbol, position, sl_details):
-                return
-            self._guard_trailing_sl(symbol, position, sl_details)
-
-        self._reconcile_duplicate_sl(symbol, position, sl_order_id)
-
-        _log.info("SL_WATCHDOG_OK | symbol=%s | order_id=%s | status=%s", symbol, sl_order_id, sl_status)
+        # Any other non-filled status (UNKNOWN, REJECTED, CANCELLED, API_ERROR) → immediate market exit
+        _log.warning("SL_WATCHDOG_REPAIR_REQUIRED | symbol=%s | order_id=%s | status=%s | immediate market exit", symbol, sl_order_id, sl_status)
+        self._cancel_sl_and_market_exit(symbol, position, f"SL_{sl_status}_IMMEDIATE")
+        return
 
     def _get_order_details(self, order_id: str) -> Optional[dict]:
         try:

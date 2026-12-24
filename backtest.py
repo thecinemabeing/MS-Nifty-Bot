@@ -203,6 +203,7 @@ def run_backtest(csv_path: Path, starting_equity: float, delta_approx: float, lo
             px = candles_5m[i].close
             
             # Check if profit ladder is enabled
+            custom_ladder_enabled = getattr(CONFIG.trade_mgmt, 'enable_custom_trailing_ladder', False)
             ladder_enabled = getattr(CONFIG.trade_mgmt, 'enable_profit_ladder', False)
             ladder_step = getattr(CONFIG.trade_mgmt, 'ladder_target_step_premium_points', 10.0)
             ladder_sl_below = getattr(CONFIG.trade_mgmt, 'ladder_sl_below_target_premium_points', 5.0)
@@ -211,7 +212,32 @@ def run_backtest(csv_path: Path, starting_equity: float, delta_approx: float, lo
             hit_sl = False
             force_exit = cur_time >= CONFIG.session.force_square_off_time
             
-            if ladder_enabled:
+            # ---- Custom irregular rung ladder (updated v2.1) ----
+            if custom_ladder_enabled:
+                profit = (
+                    px - open_trade["entry"]
+                    if open_trade["side"] == TradeSide.LONG
+                    else open_trade["entry"] - px
+                )
+                locked = None
+                for _threshold, _level, _strict in CONFIG.trade_mgmt.custom_ladder_rungs:
+                    _hit = profit > _threshold if _strict else profit >= _threshold
+                    if _hit:
+                        locked = _level
+                if locked is not None:
+                    if open_trade["side"] == TradeSide.LONG:
+                        new_sl = open_trade["entry"] + locked
+                        if new_sl > open_trade.get("sl", open_trade["entry"] - 999999.0):
+                            open_trade["sl"] = new_sl
+                    else:
+                        new_sl = open_trade["entry"] - locked
+                        if new_sl < open_trade.get("sl", open_trade["entry"] + 999999.0):
+                            open_trade["sl"] = new_sl
+                hit_sl = (
+                    px <= open_trade["sl"] if open_trade["side"] == TradeSide.LONG else px >= open_trade["sl"]
+                )
+                hit_target = False  # Ladder never exits on target, only on SL or force
+            elif ladder_enabled:
                 # Profit ladder logic - targets are stepping stones, only SL exits the trade
                 profit = (
                     px - open_trade["entry"]

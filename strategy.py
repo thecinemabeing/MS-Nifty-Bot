@@ -81,6 +81,15 @@ class StrategyEngine:
         else:
             return Signal(side=TradeSide.NONE, reason="EMA_CROSSOVER_NONE")
 
+        # Momentum filter: skip if last 2 candles oppose signal direction
+        if len(closed_5m) >= 3:
+            c1 = closed_5m[-2]
+            c2 = closed_5m[-1]
+            if trend == "UP" and c1.close < c1.open and c2.close < c2.open:
+                return Signal(side=TradeSide.NONE, reason="MOMENTUM_OPPOSING", confidence_notes="last 2 candles bearish, skipping LONG")
+            if trend == "DOWN" and c1.close > c1.open and c2.close > c2.open:
+                return Signal(side=TradeSide.NONE, reason="MOMENTUM_OPPOSING", confidence_notes="last 2 candles bullish, skipping SHORT")
+
         if trend == "UP":
             if current_price < ema20_val - CONFIG.strategy.pullback_max_distance_from_ema20_points:
                 return Signal(side=TradeSide.NONE, reason="PULLBACK_TOO_FAR", confidence_notes="price too far below EMA20")

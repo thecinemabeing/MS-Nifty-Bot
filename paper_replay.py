@@ -153,7 +153,7 @@ def main() -> None:
 
         om.enter_position(
             contract=contract,
-            side=signal.side,
+            side=TradeSide.LONG,
             quantity=args.lot_size,
             entry_price=premium,
             stop_loss=max(premium - sl_distance, 0.05),

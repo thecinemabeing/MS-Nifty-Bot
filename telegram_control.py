@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import json
+import re
+import shutil
 import socket
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -87,7 +90,7 @@ def _get_updates(offset=None):
         return {"ok": False}
 
 
-def _send_message(text, chat_id=None):
+def _send_message(text, chat_id=None, reply_markup=None):
     token = CONFIG.alerting.telegram_bot_token
     chat_id = chat_id or CONFIG.alerting.telegram_chat_id
     if not token or not chat_id:
@@ -96,6 +99,8 @@ def _send_message(text, chat_id=None):
     if text and len(text) > 4096:
         text = text[:4090] + "\n..."
     payload = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     data, err = _telegram_api("sendMessage", payload, timeout=15)
     if err:
         _log.warning("sendMessage failed: %s", err)
@@ -162,20 +167,18 @@ RESTART_FILE = Path.home() / ".nifty_bot" / "restart_requested"
 
 
 def request_restart():
-    """Signal the running bot to shut down gracefully. A supervisor
-    (launchd KeepAlive) restarts main.py automatically, so this is a
-    one-command bot restart from Telegram."""
+    """Signal the running bot to stop trading. Writes a restart flag so an
+    external supervisor can relaunch; does NOT self-kill (no working
+    supervisor, so self-kill would just leave the bot down)."""
     try:
         RESTART_FILE.write_text("1")
     except Exception:
         pass
-    _send_message("🔄 Restart requested - shutting down bot now (supervisor will relaunch).")
     try:
-        import os as _os, signal as _signal
-        time.sleep(1.0)
-        _os.kill(_os.getpid(), _signal.SIGTERM)
+        write_control("STOPPED")
     except Exception:
-        _log.exception("request_restart: failed to signal self")
+        pass
+    _send_message("🔄 Restart requested - trading stopped. Bot remains running; use /start to resume or manually restart.")
 
 
 def restart_requested():
@@ -188,6 +191,101 @@ def clear_restart():
             RESTART_FILE.unlink()
     except Exception:
         pass
+
+
+LID_SCREEN = "TailRemoteVirtual"
+
+
+def _bd_cli():
+    return shutil.which("betterdisplaycli") or "/opt/homebrew/bin/betterdisplaycli"
+
+
+def _run_bd(args, timeout=35):
+    try:
+        r = subprocess.run([_bd_cli()] + list(args), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as e:
+        return -1, str(e)
+
+
+def lid_awake_status():
+    """True = virtual screen connected (lid-awake ON), False = off, None = unknown."""
+    try:
+        if subprocess.run(["pgrep", "-x", "BetterDisplay"], capture_output=True, timeout=5).returncode != 0:
+            return False
+    except Exception:
+        pass
+    rc, out = _run_bd(["get", f"-name={LID_SCREEN}", "-connected"], timeout=20)
+    if rc != 0 or not out:
+        return None
+    m = re.findall(r"\b(on|off)\b", out.lower())
+    if not m:
+        return None
+    return m[0] == "on"
+
+
+def _set_disablesleep(on):
+    """Best-effort `pmset -a disablesleep 1|0` via passwordless sudo.
+
+    Works only after a one-time sudoers rule allows exactly these two
+    pmset commands; otherwise returns False and the virtual screen
+    (AC clamshell) path still applies."""
+    try:
+        r = subprocess.run(["sudo", "-n", "/usr/bin/pmset", "-a", "disablesleep", "1" if on else "0"],
+                           capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def set_lid_awake(on):
+    """Toggle the BetterDisplay virtual screen that keeps the Mac awake
+    lid-closed (clamshell/travel mode). ON also launches BetterDisplay
+    and re-creates the virtual screen if it was discarded."""
+    try:
+        batt = _set_disablesleep(on)
+        if on:
+            try:
+                running = subprocess.run(["pgrep", "-x", "BetterDisplay"], capture_output=True, timeout=10).returncode == 0
+            except Exception:
+                running = False
+            if not running:
+                subprocess.run(["/usr/bin/open", "-a", "BetterDisplay"], capture_output=True, timeout=15)
+                time.sleep(3)
+            _, ids = _run_bd(["get", "-identifiers"], timeout=20)
+            if LID_SCREEN not in ids:
+                _run_bd(["create", "-deviceType=virtualScreen", f"-virtualScreenName={LID_SCREEN}",
+                         "-aspectWidth=16", "-aspectHeight=9"])
+                time.sleep(1)
+            _run_bd(["set", f"-name={LID_SCREEN}", "-connected=on"])
+        else:
+            _run_bd(["set", f"-name={LID_SCREEN}", "-connected=off"])
+    except Exception as e:
+        _log.warning("set_lid_awake(%s) failed: %s", on, e)
+        return f"⚠️ Lid awake {'ON' if on else 'OFF'} failed: {e}"
+    st = lid_awake_status()
+    if on:
+        if st is True:
+            msg = ("🟢 Lid Awake ON - virtual screen connected. Mac stays awake "
+                   "with lid closed (keep AC plugged in, ventilated).")
+            msg += " Battery lid-awake enabled too (disablesleep on)." if batt else \
+                " Battery mode not enabled yet - one-time Terminal sudo setup needed."
+            return msg
+        return "⚠️ Lid Awake ON command sent but status not confirmed on - check BetterDisplay."
+    if st is False:
+        msg = ("🔴 Lid Awake OFF - virtual screen disconnected. "
+               "Mac will sleep normally when the lid closes.")
+        if not batt:
+            msg += " Note: battery disablesleep may still be on - run `sudo pmset -a disablesleep 0` in Terminal."
+        return msg
+    return "⚠️ Lid Awake OFF command sent but status unknown - check BetterDisplay."
+
+
+def _lid_keyboard():
+    return {"inline_keyboard": [[
+        {"text": "🟢 Lid Awake ON", "callback_data": "lid_on"},
+        {"text": "🔴 Lid Awake OFF", "callback_data": "lid_off"},
+    ]]}
 
 
 def _token_status():
@@ -220,6 +318,7 @@ def _set_my_commands():
         {"command": "restart", "description": "Restart bot"},
         {"command": "panic", "description": "Stop + square-off"},
         {"command": "autosuggest", "description": "Auto [ON/OFF]"},
+        {"command": "lid", "description": "Lid awake ON/OFF buttons"},
     ]
     payload = {"commands": commands}
     if allowed:
@@ -242,7 +341,7 @@ def register_commands():
 
 
 def start_control_loop():
-    _log.info("Telegram command listener started. Commands: /start /stop /status /pnl /adx /login /token /panic /restart /autosuggest")
+    _log.info("Telegram command listener started. Commands: /start /stop /status /pnl /adx /login /token /panic /restart /autosuggest /lid")
     write_control("RUNNING")
     allowed = str(CONFIG.alerting.telegram_chat_id)
     _set_my_commands()
@@ -252,7 +351,8 @@ def start_control_loop():
         "🤖 Bot Control Ready\n"
         "/start - Trading ON\n/stop - Trading OFF\n/status - Status\n/pnl - PnL\n/adx - ADX Live\n"
         "/login - Kite login link\n/token <request_token> - Save daily Kite token\n/panic YES - Stop + square-off\n"
-        "/restart - Restart bot (supervisor relaunches)\n/autosuggest - Auto [ON/OFF]"
+        "/restart - Restart bot (supervisor relaunches)\n/autosuggest - Auto [ON/OFF]\n"
+        "/lid - Lid awake ON/OFF buttons (travel mode)"
     )
     offset = None
     conflict_backoff = 5
@@ -270,6 +370,18 @@ def start_control_loop():
             if updates.get("ok") and updates.get("result"):
                 for upd in updates["result"]:
                     offset = upd["update_id"] + 1
+                    cb = upd.get("callback_query")
+                    if cb:
+                        cb_chat = str((cb.get("message") or {}).get("chat", {}).get("id") or "")
+                        cb_data = cb.get("data") or ""
+                        if cb_chat == allowed and cb_data in ("lid_on", "lid_off"):
+                            res = set_lid_awake(cb_data == "lid_on")
+                            _telegram_api("answerCallbackQuery",
+                                          {"callback_query_id": cb.get("id"),
+                                           "text": "Lid Awake ON" if cb_data == "lid_on" else "Lid Awake OFF"},
+                                          timeout=10)
+                            _send_message(res, chat_id=cb_chat)
+                        continue
                     msg = upd.get("message") or upd.get("edited_message")
                     if not msg:
                         continue
@@ -288,6 +400,8 @@ def start_control_loop():
                         _send_message("⛔ Trading DISABLED - no new trades")
                     elif text in ["/status", "status"]:
                         st = read_control().get("state")
+                        lid_st = lid_awake_status()
+                        lid_s = "ON" if lid_st is True else ("OFF" if lid_st is False else "unknown")
                         try:
                             import dashboard
                             s = dashboard.get_state()
@@ -295,10 +409,11 @@ def start_control_loop():
                                 f"📊 {st} | {s.get('mode','-')}\n"
                                 f"Pos: {s.get('position') or 'none'} | Trades: {s.get('trades_today') or 0}\n"
                                 f"PnL: ₹{(s.get('daily_pnl') or 0):.2f} | NIFTY: {s.get('nifty_spot','-')}\n"
+                                f"Lid Awake: {lid_s}\n"
                                 f"Token: {_token_status()} | Panic: {'YES' if panic_requested() else 'no'}"
                             )
                         except Exception:
-                            _send_message(f"📊 Trading Status: {st}")
+                            _send_message(f"📊 Trading Status: {st} | Lid Awake: {lid_s}")
                     elif text in ["/pnl", "pnl", "/report"]:
                         try:
                             import dashboard
@@ -367,7 +482,8 @@ def start_control_loop():
                                     tp = CONFIG.kite.tokens_path
                                     tp.parent.mkdir(parents=True, exist_ok=True)
                                     import os
-                                    tp.write_text(json.dumps({"access_token": access, "user_id": data.get("user_id"), "login_time": str(data.get("login_time",""))}))
+                                    from datetime import date as _date
+                                    tp.write_text(json.dumps({"access_token": access, "user_id": data.get("user_id"), "login_date": _date.today().isoformat(), "login_time": str(data.get("login_time",""))}))
                                     os.chmod(tp, 0o600)
                                     # also update .env KITE_ACCESS_TOKEN for current project convenience
                                     try:
@@ -383,7 +499,7 @@ def start_control_loop():
                                             ep.write_text(t)
                                     except Exception:
                                         pass
-                                    _send_message(f"✅ Kite token saved for {data.get('user_id')}. Restart bot if it was using an old token.")
+                                    _send_message(f"✅ Kite token saved for {data.get('user_id')}. The running bot will pick it up automatically (no restart needed).")
                                     _log.info("Kite token saved via Telegram for %s", data.get("user_id"))
                         except Exception as e:
                             _log.exception("token command failed")
@@ -402,6 +518,14 @@ def start_control_loop():
                         else:
                             write_suggest_control("ON")
                             _send_message("Auto suggestions: ON")
+                    elif text in ["/lid", "/lidawake", "/lidstatus"]:
+                        st = lid_awake_status()
+                        st_s = "ON" if st is True else ("OFF" if st is False else "unknown")
+                        _send_message(
+                            f"💻 Mac Lid Awake: {st_s}\n"
+                            "ON = virtual screen connected, Mac stays awake lid-closed (travel mode, AC plugged).\n"
+                            "OFF = virtual screen disconnected, normal lid sleep.",
+                            reply_markup=_lid_keyboard())
                     elif text in ["/restart", "/restart_bot"]:
                         if restart_requested():
                             _send_message("🔄 Restart already requested - waiting for supervisor to relaunch.")

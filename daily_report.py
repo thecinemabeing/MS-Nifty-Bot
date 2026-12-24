@@ -25,32 +25,6 @@ _DAY_CSV = CONFIG.logging.log_dir / "daily_report.csv"
 _DAY_DIR = CONFIG.logging.log_dir / "daily_reports"
 
 
-def _estimate_kite_charges(trades: list[dict]) -> float:
-    """Estimate Zerodha charges for option trades (buy+sell)."""
-    total = 0.0
-    for t in trades:
-        qty = abs(int(t.get("quantity") or 0))
-        if qty <= 0:
-            continue
-        entry = float(t.get("entry_price") or 0)
-        exitp = float(t.get("exit_price") or 0)
-        turnover = (entry + exitp) * qty
-        # Brokerage: ₹20 per executed order (buy+sell = 2 orders), capped by 0.1% not applicable for options flat ₹20
-        brokerage = 2 * CONFIG.backtest.option_brokerage_per_order
-        # STT on sell side: 0.0625% on premium for options (sell)
-        stt = exitp * qty * 0.000625
-        # Exchange txn charges (NSE options): ~0.053% on premium turnover
-        exch = turnover * 0.00053
-        # GST on brokerage + exchange charges
-        gst = (brokerage + exch) * CONFIG.backtest.option_gst_pct
-        # SEBI charges: ~₹10/crore
-        sebi = turnover * 0.000001
-        # Stamp duty on buy side: ~0.003% of premium
-        stamp = entry * qty * 0.00003
-        total += brokerage + stt + exch + gst + sebi + stamp
-    return round(total, 2)
-
-
 def _summarize_trades(trades: list[dict]) -> dict:
     trades_count = len(trades)
     wins = sum(1 for t in trades if (t.get("pnl") or 0) > 0)
@@ -59,8 +33,6 @@ def _summarize_trades(trades: list[dict]) -> dict:
     win_rate = round(wins / trades_count * 100, 2) if trades_count else 0.0
     gross_profit = round(sum(t.get("pnl", 0.0) for t in trades if (t.get("pnl") or 0) > 0), 2)
     gross_loss = round(abs(sum(t.get("pnl", 0.0) for t in trades if (t.get("pnl") or 0) <= 0)), 2)
-    charges = _estimate_kite_charges(trades)
-    net_after_charges = round(net_pnl - charges, 2)
 
     # individual trade details
     trade_details = []
@@ -68,7 +40,7 @@ def _summarize_trades(trades: list[dict]) -> dict:
         trade_details.append({
             "event": t.get("event"),
             "symbol": t.get("symbol"),
-            "side": "BUY" if t.get("side") in ("LONG", "SHORT") else t.get("side"),
+            "side": t.get("side"),
             "entry_price": t.get("entry_price"),
             "exit_price": t.get("exit_price"),
             "quantity": t.get("quantity"),
@@ -90,19 +62,19 @@ def _summarize_trades(trades: list[dict]) -> dict:
         "win_rate_pct": win_rate,
         "gross_profit": gross_profit,
         "gross_loss": gross_loss,
-        "charges": charges,
-        "net_after_charges": net_after_charges,
         "trades": trade_details,
     }
 
 
 def build_daily_report(max_trades: int = 5000) -> dict[str, dict]:
     trades = read_recent_trades(max_trades)
+    # Only completed trades (EXIT events) belong in the daily report.
+    # ENTRY / ENTRY_REQUESTED events are logged alongside each exit and
+    # would otherwise be double/triple-counted via the ts fallback.
+    trades = [t for t in trades if t.get("event") == "EXIT"]
 
     by_date: dict[str, list[dict]] = defaultdict(list)
     for t in trades:
-        if str(t.get("event") or "EXIT").upper() != "EXIT":
-            continue
         exit_time = t.get("exit_time") or t.get("ts") or ""
         date_str = exit_time[:10] if len(exit_time) >= 10 else "unknown"
         by_date[date_str].append(t)
@@ -112,6 +84,48 @@ def build_daily_report(max_trades: int = 5000) -> dict[str, dict]:
         report[date_str] = _summarize_trades(day_trades)
 
     return report
+
+
+def get_today_summary() -> dict:
+    """Return today's trade summary with gross_profit/gross_loss/wins/losses."""
+    report = build_daily_report()
+    today_str = datetime.now().date().isoformat()
+    return report.get(today_str, {
+        "date": today_str,
+        "trades_count": 0,
+        "wins": 0,
+        "losses": 0,
+        "net_pnl": 0.0,
+        "win_rate_pct": 0.0,
+        "gross_profit": 0.0,
+        "gross_loss": 0.0,
+        "trades": [],
+    })
+
+
+def get_monthly_summary() -> dict:
+    """Return current month's aggregated P&L from all daily reports."""
+    report = build_daily_report()
+    current_month = datetime.now().date().strftime("%Y-%m")
+    month_net = month_gross_profit = month_gross_loss = 0.0
+    month_trades = month_wins = month_losses = 0
+    for date_str, summary in report.items():
+        if date_str.startswith(current_month):
+            month_net += summary.get("net_pnl", 0.0)
+            month_gross_profit += summary.get("gross_profit", 0.0)
+            month_gross_loss += summary.get("gross_loss", 0.0)
+            month_trades += summary.get("trades_count", 0)
+            month_wins += summary.get("wins", 0)
+            month_losses += summary.get("losses", 0)
+    return {
+        "month": current_month,
+        "trades_count": month_trades,
+        "wins": month_wins,
+        "losses": month_losses,
+        "net_pnl": round(month_net, 2),
+        "gross_profit": round(month_gross_profit, 2),
+        "gross_loss": round(month_gross_loss, 2),
+    }
 
 
 def cleanup_old_reports(retention_days: int = 30) -> tuple[list[str], list[str]]:
@@ -181,84 +195,69 @@ def save_daily_report() -> tuple[Path, Path]:
 
 def send_daily_report_telegram() -> None:
     from logger import send_telegram_alert
+    from session_dashboard import get_session_dashboard_url
     report = build_daily_report()
     today_str = datetime.now().date().isoformat()
     summary = report.get(today_str)
     if not summary:
         return
-    
-    exit_trades = [t for t in summary['trades'] if t.get('event') == 'EXIT']
-    
-    # Build single message
-    lines = [
-        f"📊 DAILY REPORT {today_str}",
-        f"━━━━━━━━━━━━━━━━━━",
-        f"Total Trades: {summary['trades_count']} ({summary['wins']}W / {summary['losses']}L)",
-        f"Net PnL: ₹{summary['net_pnl']:,.2f}",
-        f"Charges (est.): ₹{summary.get('charges', 0):,.2f}",
-        f"Net After Charges: ₹{summary.get('net_after_charges', 0):,.2f}",
-        f"Win Rate: {summary['win_rate_pct']}%",
-        f"",
-    ]
-    
-    for i, t in enumerate(exit_trades, 1):
-        side_emoji = "📈" if t.get('side') == 'LONG' else "📉"
-        outcome = "✅" if (t.get('pnl') or 0) > 0 else "❌"
-        symbol = t.get('symbol', '?')
-        strike = t.get('strike', '?')
-        opt_type = t.get('option_type', '?')
-        qty = t.get('quantity', 0)
-        entry = t.get('entry_price', 0)
-        exit_p = t.get('exit_price', 0)
-        pnl = t.get('pnl', 0)
-        reason = t.get('reason', '?')
-        entry_time = t.get('entry_time', '?')
-        exit_time = t.get('exit_time', '?')
-        
-        try:
-            et = entry_time.split('T')[1][:5] if 'T' in entry_time else entry_time
-            xt = exit_time.split('T')[1][:5] if 'T' in exit_time else exit_time
-        except:
-            et = entry_time
-            xt = exit_time
-        
-        premium_pts = exit_p - entry
-        index_pts_est = abs(premium_pts / 0.55)
-        
-        lines.append(
-            f"{i}. {side_emoji} {symbol} {outcome} [{reason}]\n"
-            f"   {strike} {opt_type} | Qty: {qty}\n"
-            f"   ⏰ {et} → {xt}\n"
-            f"   💰 Premium: ₹{entry:.2f} → ₹{exit_p:.2f} ({premium_pts:+.2f} pts)\n"
-            f"   📊 Index (est.): {index_pts_est:.1f} pts\n"
-            f"   💵 PnL: ₹{pnl:,.2f}"
-        )
-    
-    lines.append(f"")
-    lines.append(f"━━━━━━━━━━━━━━━━━━")
-    lines.append(f"🏁 SESSION TOTAL: ₹{summary['net_pnl']:,.2f} | Trades: {summary['trades_count']} | Win%: {summary['win_rate_pct']}%")
-    
-    text = "\n".join(lines)
-    
-    # Telegram limit is 4096 chars; split if needed
-    if len(text) <= 4000:
-        send_telegram_alert("DAILY_REPORT", text)
-    else:
-        # Split into chunks
-        chunks = []
-        current = ""
-        for line in lines:
-            if len(current) + len(line) + 1 > 3900:
-                chunks.append(current)
-                current = line + "\n"
-            else:
-                current += line + "\n"
-        if current:
-            chunks.append(current)
-        
-        for i, chunk in enumerate(chunks):
-            prefix = f"📊 DAILY REPORT {today_str} ({i+1}/{len(chunks)})\n" if i > 0 else ""
-            send_telegram_alert("DAILY_REPORT", prefix + chunk)
+    session_url = get_session_dashboard_url()
+    text = (
+        f"[NIFTY Bot] Daily Report {today_str}\n"
+        f"Trades: {summary['trades_count']} ({summary['wins']}W/{summary['losses']}L)\n"
+        f"Net PnL: Rs.{summary['net_pnl']:,.2f}\n"
+        f"WinRate: {summary['win_rate_pct']}%\n"
+        f"GrossProfit: Rs.{summary['gross_profit']:,.2f}\n"
+        f"GrossLoss: Rs.{summary['gross_loss']:,.2f}\n"
+        f"📊 Session Dashboard: {session_url}"
+    )
+    send_telegram_alert("DAILY_REPORT", text)
+
+
+def get_today_summary() -> dict:
+    """Return today's trade summary with gross_profit and gross_loss."""
+    report = build_daily_report()
+    today_str = datetime.now().date().isoformat()
+    return report.get(today_str, {
+        "date": today_str,
+        "trades_count": 0,
+        "wins": 0,
+        "losses": 0,
+        "net_pnl": 0.0,
+        "win_rate_pct": 0.0,
+        "gross_profit": 0.0,
+        "gross_loss": 0.0,
+        "trades": [],
+    })
+
+
+def get_monthly_summary() -> dict:
+    """Return current month's aggregated P&L from all daily reports."""
+    report = build_daily_report()
+    current_month = datetime.now().date().strftime("%Y-%m")
+    month_net_pnl = 0.0
+    month_gross_profit = 0.0
+    month_gross_loss = 0.0
+    month_trades = 0
+    month_wins = 0
+    month_losses = 0
+    for date_str, summary in report.items():
+        if date_str.startswith(current_month):
+            month_net_pnl += summary.get("net_pnl", 0.0)
+            month_gross_profit += summary.get("gross_profit", 0.0)
+            month_gross_loss += summary.get("gross_loss", 0.0)
+            month_trades += summary.get("trades_count", 0)
+            month_wins += summary.get("wins", 0)
+            month_losses += summary.get("losses", 0)
+    return {
+        "month": current_month,
+        "trades_count": month_trades,
+        "wins": month_wins,
+        "losses": month_losses,
+        "net_pnl": round(month_net_pnl, 2),
+        "gross_profit": round(month_gross_profit, 2),
+        "gross_loss": round(month_gross_loss, 2),
+    }
 
 
 def main() -> None:

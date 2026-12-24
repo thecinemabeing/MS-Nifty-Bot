@@ -74,6 +74,7 @@ class TradingBot:
             self.kite.set_paper_equity(CONFIG.backtest.starting_equity)
         self.order_mgr = OrderManager(self.kite, get_ltp=self._get_option_ltp)
         self.order_mgr.on_exit(self._on_position_exit)
+        self.order_mgr.on_entry_retry(self._on_entry_retry)
 
         self.spot_token: int | None = None
         self._latest_option_ltp: dict[str, float] = {}
@@ -82,6 +83,12 @@ class TradingBot:
         self._last_daily_report_date: str | None = None
         self._last_session_save: float = 0.0
         self._margin_blocked: bool = False
+        self._last_10k_alert: float = 0.0
+        self._entry_retry_pending: bool = False
+        self._entry_retry_symbol: str | None = None
+        self._entry_retry_signal = None
+        self._last_signal_side: TradeSide | None = None
+        self._last_signal_reason: str | None = None
 
     # ------------------------------------------------------------
     # STARTUP
@@ -94,11 +101,24 @@ class TradingBot:
         elif CONFIG.mode == TradingMode.LIVE:
             _log.info("LIVE TRADING: Using REAL Kite market data | Orders are REAL (real capital at risk)")
 
-        try:
-            self.kite.login()
-        except Exception:
-            _log.exception("Kite login failed - aborting")
-            return
+        # Start Telegram control BEFORE Kite auth so /login and /token work even
+        # when the daily access token has expired. The control loop is a daemon
+        # thread and stays reachable while we retry authentication below.
+        ctrl_thread = threading.Thread(target=start_control_loop, daemon=True)
+        ctrl_thread.start()
+        _log.info("Telegram control enabled - use /start, /stop, /status from your bot")
+
+        # Authenticate with retries instead of aborting, so the bot stays up and
+        # picks up a fresh token sent via Telegram (/login -> /token <request_token>).
+        while True:
+            try:
+                self.kite.login()
+                break
+            except Exception:
+                _log.exception("Kite login failed - retrying in background (send /login then /token <request_token> via Telegram)")
+                if _shutdown.is_set():
+                    return
+                _time.sleep(60)
 
         if CONFIG.mode == TradingMode.LIVE:
             margin = self.margin_mgr.get_available_margin()
@@ -144,10 +164,6 @@ class TradingBot:
 
         margin_thread = threading.Thread(target=self._margin_monitor_loop, daemon=True)
         margin_thread.start()
-
-        ctrl_thread = threading.Thread(target=start_control_loop, daemon=True)
-        ctrl_thread.start()
-        _log.info("Telegram control enabled - use /start, /stop, /status from your bot")
 
         self.suggestion_bot = TradeSuggestionBot(self.kite, self.candles, self.strategy)
         self.suggestion_bot.spot_token = None
@@ -201,6 +217,15 @@ class TradingBot:
             tsym = t.get("tradingsymbol")
             if tsym and price:
                 self._latest_option_ltp[tsym] = price
+            if token and price:
+                try:
+                    self.order_mgr.note_tick_peak(tsym, price)
+                except Exception:
+                    pass
+                try:
+                    self.order_mgr.note_tick_by_token(token, price)
+                except Exception:
+                    pass
 
     def _get_option_ltp(self, tradingsymbol: str) -> float | None:
         if tradingsymbol in self._latest_option_ltp:
@@ -316,6 +341,10 @@ class TradingBot:
         if len(closed_5m) < 45:
             return
         latest_bar_ts = closed_5m[-1].ts
+        if self._entry_retry_pending and latest_bar_ts != last_processed_bar_ts:
+            self._entry_retry_pending = False
+            self._retry_entry(closed_5m)
+            return
         if latest_bar_ts == last_processed_bar_ts:
             return  # already evaluated this closed candle
 
@@ -352,6 +381,8 @@ class TradingBot:
         vwap_series = self._vwap_series_for(closed_5m)
 
         signal = self.strategy.evaluate(closed_5m, closed_15m, vwap_series, symbol="NIFTY")
+        self._last_signal_side = signal.side
+        self._last_signal_reason = signal.reason
         if signal.side in (TradeSide.LONG, TradeSide.SHORT):
             now_t = now_ist_time()
             start_t = getattr(CONFIG.session, 'setup_scan_start', dtime(9, 20))
@@ -364,10 +395,11 @@ class TradingBot:
                     return
                 if bar_t is not None and bar_t >= dtime(15, 15):
                     return
-            allowed, adx_reason = self.risk.adx_band_allows(signal.adx)
-            if not allowed:
-                _log.info("Entry blocked by ADX band: %s", adx_reason)
-                return
+            if CONFIG.strategy.use_adx_filter:
+                allowed, adx_reason = self.risk.adx_band_allows(signal.adx)
+                if not allowed:
+                    _log.info("Entry blocked by ADX band: %s", adx_reason)
+                    return
             self._execute_signal(signal)
 
     def _vwap_series_for(self, closed_5m) -> list[float]:
@@ -420,6 +452,9 @@ class TradingBot:
             return True, "OPTION_FILTERS_UNAVAILABLE"
 
     def _execute_signal(self, signal) -> None:
+        # Retain the signal so a timed-out entry can be retried with a fresh
+        # re-evaluation on the next scan iteration (no MARKET fallback).
+        self._entry_retry_signal = signal
         if not self._check_margin_safety():
             _log.warning("Entry blocked due to low margin")
             return
@@ -473,7 +508,7 @@ class TradingBot:
 
         self._active_symbol = contract.tradingsymbol
         self.order_mgr.enter_position(
-            contract=contract, side=signal.side, quantity=sizing.quantity,
+            contract=contract, side=TradeSide.LONG, quantity=sizing.quantity,
             entry_price=premium, stop_loss=premium_sl, target=premium_target,
             initial_sl=sl_distance, entry_adx=signal.adx,
         )
@@ -481,8 +516,49 @@ class TradingBot:
         trade_num = self.risk.stats.trades_taken + 1
         send_telegram_alert(
             "POSITION_OPEN",
-            f"TRADE: {trade_num} | {contract.tradingsymbol} | Qty: {sizing.quantity} | Side: {signal.side.value} | Entry: ₹{premium:.2f} | SL: ₹{premium_sl:.2f} | Target: ₹{premium_target:.2f} | ADX: {signal.adx:.1f} | Lots: {sizing.lots}",
+            f"TRADE: {trade_num} | {contract.tradingsymbol} | Qty: {sizing.quantity} | Side: LONG | Entry: ₹{premium:.2f} | SL: ₹{premium_sl:.2f} | Target: ₹{premium_target:.2f} | ADX: {signal.adx:.1f} | Lots: {sizing.lots}",
         )
+
+    def _retry_entry(self, closed_5m) -> None:
+        """Retry a previously timed-out entry on the next scan iteration (~5s).
+
+        Re-evaluates the strategy with fresh price/candles. If a valid fresh
+        signal exists, no position is open, and margin is OK, places a NEW
+        LIMIT at the current price. Aborts (no infinite retry) when there is
+        no fresh setup.
+        """
+        if self._entry_retry_signal is None:
+            return
+        signal = self._entry_retry_signal
+        self._entry_retry_signal = None
+        self._entry_retry_pending = False
+        # Re-evaluate strategy with fresh candles before re-entering
+        closed_15m = self.candles.get_closed_candles(self.spot_token, CONFIG.session.higher_timeframe_min)
+        if len(closed_15m) < 20:
+            _log.debug("ENTRY_RETRY_ABORT | reason=insufficient_15m_candles")
+            return
+        vwap_series = self._vwap_series_for(closed_5m)
+        fresh_signal = self.strategy.evaluate(closed_5m, closed_15m, vwap_series, symbol="NIFTY")
+        if fresh_signal.side not in (TradeSide.LONG, TradeSide.SHORT):
+            _log.info("ENTRY_RETRY_ABORT | reason=no_fresh_signal")
+            return
+        self._execute_signal(fresh_signal)
+
+    def _mark_entry_retry(self, symbol: str, signal) -> None:
+        """Called by order_manager when an entry order was not filled."""
+        self._entry_retry_pending = True
+        self._entry_retry_symbol = symbol
+        self._entry_retry_signal = signal
+
+    def _on_entry_retry(self, symbol: str, side) -> None:
+        """Called by order_manager when an entry order was not filled.
+
+        Sets a flag so the next scan iteration retries the entry instead of
+        waiting for the next closed candle.
+        """
+        self._entry_retry_pending = True
+        self._entry_retry_symbol = symbol
+        _log.info("ENTRY_RETRY_PENDING | symbol=%s | will retry on next scan iteration", symbol)
 
     def _estimate_margin_per_lot(self, contract, premium: float) -> float:
         # Buying options is fully paid (no leverage on the long premium side);
@@ -493,6 +569,43 @@ class TradingBot:
     # POSITION MONITOR LOOP (exits - runs independently of entry scan)
     # ------------------------------------------------------------
 
+    def _get_dashboard_pnl_fields(self) -> dict:
+        """Daily/monthly aggregates for the dashboard (V3-compatible fields)."""
+        try:
+            import daily_report as _dr
+            today = _dr.get_today_summary()
+            monthly = _dr.get_monthly_summary()
+        except Exception:
+            today = {"gross_profit": 0.0, "gross_loss": 0.0, "trades_count": 0, "wins": 0, "losses": 0}
+            monthly = {"net_pnl": 0.0, "gross_profit": 0.0, "gross_loss": 0.0, "trades_count": 0}
+        return {
+            "daily_gross_profit": round(today.get("gross_profit", 0.0), 2),
+            "daily_gross_loss": round(today.get("gross_loss", 0.0), 2),
+            "daily_trades": today.get("trades_count", 0),
+            "daily_wins": today.get("wins", 0),
+            "daily_losses": today.get("losses", 0),
+            "monthly_pnl": round(monthly.get("net_pnl", 0.0), 2),
+            "monthly_gross_profit": round(monthly.get("gross_profit", 0.0), 2),
+            "monthly_gross_loss": round(monthly.get("gross_loss", 0.0), 2),
+            "monthly_trades": monthly.get("trades_count", 0),
+        }
+
+    def _live_position_pnl(self, pos):
+        """Compute live current_pnl and index_points (premium move) from live LTP."""
+        live_current_pnl = 0.0
+        live_index_points = 0.0
+        if pos:
+            ltp = self._get_option_ltp(pos.contract.tradingsymbol)
+            if ltp is None or ltp <= 0:
+                ltp = pos.entry_price
+            if pos.side == TradeSide.LONG:
+                live_current_pnl = (ltp - pos.entry_price) * pos.quantity
+                live_index_points = ltp - pos.entry_price
+            else:
+                live_current_pnl = (pos.entry_price - ltp) * pos.quantity
+                live_index_points = pos.entry_price - ltp
+        return live_current_pnl, live_index_points
+
     def _position_monitor_loop(self) -> None:
         while not _shutdown.is_set():
             try:
@@ -500,6 +613,22 @@ class TradingBot:
 
                 if is_force_square_off_time():
                     self.order_mgr.force_square_off_all()
+
+                # Live dashboard P&L update on every monitor tick (current_pnl / index_points)
+                positions = self.order_mgr.get_open_positions()
+                pos = positions[0] if positions else None
+                live_pnl, live_index_pts = self._live_position_pnl(pos)
+                dashboard.update_state(
+                    position=pos.contract.tradingsymbol if pos else None,
+                    entry_price=pos.entry_price if pos else None,
+                    option_premium=self._get_option_ltp(pos.contract.tradingsymbol) if pos else None,
+                    current_pnl=round(live_pnl, 2),
+                    index_points=round(live_index_pts, 2),
+                    **self._get_dashboard_pnl_fields(),
+                    trades_today=self.risk.stats.trades_taken,
+                    win_rate=round(self.risk.win_rate(), 1),
+                    daily_pnl=round(self.risk._daily_pnl, 2),
+                )
             except Exception:
                 _log.exception("Unhandled error in position monitor loop - continuing.")
             _time.sleep(CONFIG.session.position_monitor_interval_sec)
@@ -534,6 +663,20 @@ class TradingBot:
         win_rate = self.risk.win_rate()
         daily_pnl = self.risk.stats.realized_pnl
 
+        # ₹10k profit milestone alert
+        if daily_pnl > 0:
+            milestone = int(daily_pnl // 10000) * 10000
+            if milestone > self._last_10k_alert and milestone > 0:
+                self._last_10k_alert = float(milestone)
+                send_telegram_alert(
+                    "PROFIT_MILESTONE",
+                    f"🎯 ₹{milestone:,} PROFIT MILESTONE REACHED\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"Cumulative Realized PnL: ₹{daily_pnl:,.2f}\n"
+                    f"Trades Taken: {total_trades} | Win Rate: {win_rate:.1f}%\n"
+                    f"Milestone: ₹{milestone:,} crossed!",
+                )
+
         premium_pts = exit_premium - entry_premium
         index_pts_est = abs(premium_pts / delta_est)
         direction = "📈" if side == TradeSide.LONG else "📉"
@@ -558,7 +701,7 @@ class TradingBot:
         )
         send_telegram_alert("POSITION_CLOSE", msg)
         dashboard.update_state(
-            position=None, current_pnl=0, daily_pnl=round(self.risk.stats.realized_pnl, 2),
+            position=None, current_pnl=0, daily_pnl=round(self.risk._daily_pnl, 2),
             trades_today=self.risk.stats.trades_taken, win_rate=round(self.risk.win_rate(), 1),
         )
 
@@ -765,6 +908,7 @@ class TradingBot:
         pos = positions[0] if positions else None
         levels = getattr(self, "_market_levels", {}) or {}
         live_spot = self._get_spot_ltp()
+        live_pnl, live_index_pts = self._live_position_pnl(pos)
 
         dashboard.update_state(
             nifty_spot=round(live_spot, 2) if live_spot else (closes[-1] if closes else None),
@@ -781,10 +925,14 @@ class TradingBot:
             entry_price=pos.entry_price if pos else None,
             atm_strike=pos.contract.strike if pos else None,
             option_premium=self._get_option_ltp(pos.contract.tradingsymbol) if pos else None,
+            signal=(f"{self._last_signal_side.value} {self._last_signal_reason}" if self._last_signal_side else "NONE"),
+            current_pnl=round(live_pnl, 2),
+            index_points=round(live_index_pts, 2),
             available_margin=round(self.margin_mgr.get_available_margin(), 2),
             trades_today=self.risk.stats.trades_taken,
-            daily_pnl=round(self.risk.stats.realized_pnl, 2),
+            daily_pnl=round(self.risk._daily_pnl, 2),
             win_rate=round(self.risk.win_rate(), 1),
+            **self._get_dashboard_pnl_fields(),
         )
 
     # ------------------------------------------------------------

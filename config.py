@@ -160,8 +160,9 @@ class IndicatorConfig:
 @dataclass(frozen=True)
 class StrategyConfig:
     # V1 band: eligible when ADX >= 23.0 and <= 999.0
-    adx_min: float = 23.0
+    adx_min: float = 0.0   # ADX limit removed - trade regardless of ADX value
     adx_max: float = 999.0
+    use_adx_filter: bool = False
     atr_min_points: float = 10.0
     ema_flat_slope_lookback: int = 5
     ema_flat_slope_min_points: float = 1.5
@@ -214,7 +215,7 @@ class TradeManagementConfig:
     trail_lock_premium_points: float = 8.0      # legacy alias
     trail_step_index_points: float = 2.0         # legacy, unused
 
-    sl_order_type: str = "SL-M"                # stop-market for guaranteed fill in live
+    sl_order_type: str = "SL"                # stop-limit: exit fills at trigger price (−5), no slippage past SL
     sl_limit_offset_points: float = 2.0         # limit price = trigger +/- this
     sl_escalation_watchdog_sec: float = 5.0     # if SL-limit unfilled in this
                                                    # window, fire market exit
@@ -230,17 +231,25 @@ class TradeManagementConfig:
     use_sl_m_after_trail: bool = True           # use SL-M instead of SL-Limit after trail starts
     sl_m_slippage_points: float = 0.5           # expected slippage on SL-M fills
 
-    # V1: fixed initial SL; winners managed by continuous trailing (no fixed target exit)
+    # V2.1: fixed initial SL = entry - 5.0; winners managed by custom trailing ladder (no fixed target exit).
+    # Every trade starts with SL = entry - 5.0 (fixed). Ladder only moves SL UP as profit grows.
     use_fixed_sl_target: bool = True
     use_fixed_target_exit: bool = False
-    fixed_sl_premium_points: float = 10.0        # SL = entry - 10 premium points
-    fixed_target_premium_points: float = 10.0    # reference distance; target exit off
+    fixed_sl_premium_points: float = 5.0        # SL = entry - 5.0 premium points (fixed for every trade)
+    fixed_target_premium_points: float = 3.0    # unused (target exit disabled)
 
-    # ---- Profit Ladder ----
-    enable_profit_ladder: bool = True
-    ladder_target_step_premium_points: float = 10.0   # +10 each step
-    ladder_sl_below_target_premium_points: float = 5.0  # SL = target - 5 (5 pts trail)
-    ladder_first_target_premium_points: float = 10.0    # first target at +10
+    # ---- Custom Trailing Ladder ----
+    enable_profit_ladder: bool = False
+    ladder_target_step_premium_points: float = 3.0    # unused (custom ladder used instead)
+    ladder_sl_below_target_premium_points: float = 2.0  # unused
+    ladder_first_target_premium_points: float = 3.0    # unused
+
+    enable_custom_trailing_ladder: bool = True
+    custom_ladder_rungs: tuple = (
+        (5.0, 1.0, False),    # profit >= +5  -> lock SL at entry + 1
+        (10.0, 8.0, False),   # profit >= +10 -> lock SL at entry + 8
+        (15.0, 13.0, False),  # profit >= +15 -> lock SL at entry + 13, then every +5 target SL = target - 2
+    )
 
 
 # ============================================================
@@ -295,13 +304,13 @@ class RiskConfig:
 
 @dataclass(frozen=True)
 class OrderConfig:
-    entry_order_type: str = "MARKET"
+    entry_order_type: str = "LIMIT"        # LIMIT only, no MARKET fallback
     fill_confirmation_poll_interval_sec: float = 0.5
     fill_confirmation_timeout_sec: float = 10.0
     max_order_retries: int = 3
     reject_retry_backoff_sec: float = 2.0
     exit_limit_timeout_sec: float = 3.0
-    entry_fill_timeout_sec: float = 300.0
+    entry_fill_timeout_sec: float = 30.0   # cancel unfilled LIMIT after 30s and retry with fresh LIMIT
 
 
 # ============================================================
@@ -310,7 +319,7 @@ class OrderConfig:
 
 @dataclass(frozen=True)
 class LoggingConfig:
-    log_dir: Path = Path.home() / ".nifty_bot" / "logs"
+    log_dir: Path = Path.home() / ".nifty_bot" / "logs_v21"
     log_level: str = "INFO"
     log_to_console: bool = True
     log_to_file: bool = True
@@ -325,7 +334,7 @@ class LoggingConfig:
 
 @dataclass(frozen=True)
 class DashboardConfig:
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"          # localhost only
     port: int = 8765
     refresh_interval_sec: float = 2.0
 
@@ -383,8 +392,8 @@ class AlertingConfig:
 
 @dataclass(frozen=True)
 class KillSwitchConfig:
-    killswitch_path: Path = Path("/tmp/nifty_bot_killswitch")
-    session_state_path: Path = Path.home() / ".nifty_bot" / "session_state.json"
+    killswitch_path: Path = Path("/tmp/nifty_bot_killswitch_v21")
+    session_state_path: Path = Path.home() / ".nifty_bot" / "session_state_v21.json"
     session_save_interval_sec: float = 30.0
 
 
