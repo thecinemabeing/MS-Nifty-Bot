@@ -235,7 +235,7 @@ class TradeManagementConfig:
     # Every trade starts with SL = entry - 5.0 (fixed). Ladder only moves SL UP as profit grows.
     use_fixed_sl_target: bool = True
     use_fixed_target_exit: bool = False
-    fixed_sl_premium_points: float = 5.0        # SL = entry - 5.0 premium points (fixed for every trade)
+    fixed_sl_premium_points: float = 2.0        # SL = entry - 2.0 premium points (fixed for every trade)
     fixed_target_premium_points: float = 3.0    # unused (target exit disabled)
 
     # ---- Custom Trailing Ladder ----
